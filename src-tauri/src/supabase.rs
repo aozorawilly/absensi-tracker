@@ -1,0 +1,804 @@
+use chrono::Timelike;
+use reqwest::{header, Client};
+
+use crate::models::*;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+pub struct SupabaseClient {
+    pub url: String,
+    _anon_key: String,
+    pub client: Client,
+}
+
+impl SupabaseClient {
+    pub fn new(url: String, anon_key: String) -> Self {
+        let mut headers = header::HeaderMap::new();
+        headers.insert("apikey", header::HeaderValue::from_str(&anon_key).unwrap());
+        headers.insert(
+            "Authorization",
+            header::HeaderValue::from_str(&format!("Bearer {}", anon_key)).unwrap(),
+        );
+
+        let client = Client::builder()
+            .default_headers(headers)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+
+        Self {
+            url,
+            _anon_key: anon_key,
+            client,
+        }
+    }
+
+    pub fn is_network_available(&self) -> bool {
+        // Simple check for parity with C#'s network availability
+        // Try connecting to a reliable public IP (Google DNS)
+        use std::net::TcpStream;
+        use std::time::Duration;
+        
+        TcpStream::connect_timeout(
+            &"8.8.8.8:53".parse().unwrap(),
+            Duration::from_millis(1000)
+        ).is_ok()
+    }
+
+    pub async fn sign_in(&self, email: &str, password: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}/auth/v1/token?grant_type=password", self.url);
+        let body = serde_json::json!({
+            "email": email,
+            "password": password,
+        });
+
+        let response = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            let json = response
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json)
+        } else {
+            Err(format!("Login failed: {}", response.status()))
+        }
+    }
+
+    pub async fn get_organizations(&self, token: &str, user_id: &str) -> Result<Vec<Organization>, String> {
+        let url = format!(
+            "{}/rest/v1/organization_members?user_id=eq.{}&select=id,organization_id,organizations(*)",
+            self.url,
+            user_id
+        );
+        let response = self
+            .client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let members = response
+            .json::<Vec<serde_json::Value>>()
+            .await
+            .map_err(|e| e.to_string())?;
+            
+        let mut org_map = std::collections::HashMap::new();
+        for m in members {
+            let mut org_value = m["organizations"].clone();
+            if let Some(org_obj) = org_value.as_object_mut() {
+                if let Some(member_id) = m["id"].as_i64() {
+                    org_obj.insert("member_id".to_string(), serde_json::json!(member_id));
+                }
+            }
+            if let Ok(org) = serde_json::from_value::<Organization>(org_value) {
+                org_map.insert(org.id, org);
+            }
+        }
+        
+        let mut orgs: Vec<Organization> = org_map.into_values().collect();
+        orgs.sort_by_key(|o| o.id);
+        Ok(orgs)
+    }
+
+    pub async fn get_member_id(&self, token: &str, user_id: &str, org_id: i64) -> Result<i64, String> {
+        let url = format!(
+            "{}/rest/v1/organization_members?user_id=eq.{}&organization_id=eq.{}&select=id",
+            self.url, user_id, org_id
+        );
+        let response = self
+            .client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let json = response.json::<Vec<serde_json::Value>>().await.map_err(|e| e.to_string())?;
+        if let Some(member) = json.first() {
+            if let Some(id) = member["id"].as_i64() {
+                return Ok(id);
+            }
+        }
+        Err("Member ID not found for this organization".to_string())
+    }
+
+    pub async fn get_projects(&self, token: &str, org_id: i64) -> Result<Vec<Project>, String> {
+        self.get_projects_for_member(token, 0, org_id).await
+    }
+
+    pub async fn get_projects_for_member(&self, token: &str, member_id: i64, org_id: i64) -> Result<Vec<Project>, String> {
+        let direct_projects = self.get_projects_by_org(token, org_id).await.unwrap_or_default();
+        if !direct_projects.is_empty() {
+            return Ok(direct_projects);
+        }
+
+        if member_id != 0 {
+            let rpc_url = format!("{}/rest/v1/rpc/get_my_assigned_projects", self.url);
+            let body = serde_json::json!({
+                "user_id_param": member_id,
+                "org_id_param": org_id,
+            });
+            if let Ok(response) = self
+                .client
+                .post(rpc_url)
+                .header("Authorization", format!("Bearer {}", token))
+                .json(&body)
+                .send()
+                .await
+            {
+                if response.status().is_success() {
+                    if let Ok(projects) = response.json::<Vec<Project>>().await {
+                        return Ok(projects);
+                    }
+                }
+            }
+        }
+
+        Ok(direct_projects)
+    }
+
+    async fn get_projects_by_org(&self, token: &str, org_id: i64) -> Result<Vec<Project>, String> {
+        let url = format!(
+            "{}/rest/v1/projects?organization_id=eq.{}&select=*",
+            self.url, org_id
+        );
+        let response = self
+            .client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let json = response
+            .json::<Vec<Project>>()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json)
+    }
+
+    pub async fn get_tasks(&self, token: &str, project_id: i64, user_id: &str) -> Result<Vec<TaskModel>, String> {
+        let _ = user_id;
+        let url = format!(
+            "{}/rest/v1/tasks?project_id=eq.{}&select=*",
+            self.url, project_id
+        );
+        let response = self
+            .client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let json = response
+            .json::<Vec<TaskModel>>()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json)
+    }
+
+    pub async fn get_assigned_tasks(&self, token: &str, member_id: i64, org_id: i64) -> Result<Vec<TaskModel>, String> {
+        let rpc_url = format!("{}/rest/v1/rpc/get_my_assigned_tasks", self.url);
+        let body = serde_json::json!({
+            "user_id_param": member_id,
+            "org_id_param": org_id,
+        });
+        let response = self
+            .client
+            .post(rpc_url)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            response
+                .json::<Vec<TaskModel>>()
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            Err(format!("Failed to fetch assigned tasks: {}", response.status()))
+        }
+    }
+
+    pub async fn create_task(&self, token: &str, name: &str, project_id: i64, user_id: &str) -> Result<TaskModel, String> {
+        let url = format!("{}/rest/v1/tasks", self.url);
+        let body = serde_json::json!({
+            "name": name,
+            "project_id": project_id,
+            "user_id": user_id,
+            "status_id": 1,
+        });
+
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Prefer", "return=representation")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            let tasks = response.json::<Vec<TaskModel>>().await.map_err(|e| e.to_string())?;
+            tasks.into_iter().next().ok_or_else(|| "Empty response".to_string())
+        } else {
+            let err_text = response.text().await.unwrap_or_default();
+            Err(format!("Create task failed: {}", err_text))
+        }
+    }
+
+    pub async fn update_task(&self, token: &str, task_id: i64, name: &str) -> Result<(), String> {
+        let url = format!("{}/rest/v1/tasks?id=eq.{}", self.url, task_id);
+        let body = serde_json::json!({
+            "name": name,
+        });
+
+        let response = self
+            .client
+            .patch(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            let err_text = response.text().await.unwrap_or_default();
+            Err(format!("Update task failed: {}", err_text))
+        }
+    }
+
+    pub async fn delete_task(&self, token: &str, task_id: i64) -> Result<(), String> {
+        let url = format!("{}/rest/v1/tasks?id=eq.{}", self.url, task_id);
+
+        let response = self
+            .client
+            .delete(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Delete task failed: {}", response.status()))
+        }
+    }
+
+
+    /// Uploads screenshot to storage and returns the PUBLIC URL.
+    pub async fn upload_screenshot(
+        &self,
+        token: &str,
+        member_id: i64,
+        data: Vec<u8>,
+    ) -> Result<String, String> {
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let file_path = format!("{}/{}.jpg", member_id, timestamp);
+        let url = format!("{}/storage/v1/object/screenshots/{}", self.url, file_path);
+
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Content-Type", "image/jpeg")
+            .body(data)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            // Construct the public URL as expected by the web application
+            let public_url = format!("{}/storage/v1/object/public/screenshots/{}", self.url, file_path);
+            Ok(public_url)
+        } else {
+            Err(format!("Upload failed: {}", response.status()))
+        }
+    }
+
+    /// Registers the screenshot in the `screenshots` table exactly like the C# tracker.
+    pub async fn register_screenshot(
+        &self,
+        token: &str,
+        record: ScreenshotRecord,
+    ) -> Result<(), String> {
+        let url = format!("{}/rest/v1/screenshots", self.url);
+
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&record)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            let err_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());
+            Err(format!("DB registration failed: {}", err_text))
+        }
+    }
+
+    pub async fn upsert_activity_rpc(
+        &self,
+        token: &str,
+        member_id: i64,
+        project_id: Option<i64>,
+        time_slot: &str,
+        duration: i32,
+        kb_sec: i32,
+        mouse_sec: i32,
+        keys: i32,
+        clicks: i32,
+    ) -> Result<Option<i64>, String> {
+        let url = format!("{}/rest/v1/rpc/upsert_activity", self.url);
+        // Floor to hour for grouping
+        let dt = chrono::Utc::now()
+            .with_minute(0).unwrap()
+            .with_second(0).unwrap()
+            .with_nanosecond(0).unwrap();
+        let body = serde_json::json!({
+            "p_member_id": member_id,
+            "p_project_id": project_id,
+            "p_time_slot": time_slot,
+            "p_duration_seconds": duration,
+            "p_keyboard_seconds": kb_sec,
+            "p_mouse_seconds": mouse_sec,
+            "p_keys_count": keys,
+            "p_clicks_count": clicks,
+            "p_hourly_slot": get_hourly_slot_string_local(dt),
+            "p_date": dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
+            "p_client_type": "desktop"
+        });
+
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            let json = response.json::<serde_json::Value>().await.map_err(|e| e.to_string())?;
+            // RPC sometimes returns the object directly or in a list depending on definition
+            if let Some(id) = json.as_i64() {
+                return Ok(Some(id));
+            }
+            if let Some(list) = json.as_array() {
+                if let Some(first) = list.first() {
+                    return Ok(first["id"].as_i64());
+                }
+            }
+            if let Some(id) = json["id"].as_i64() {
+                return Ok(Some(id));
+            }
+            Ok(None)
+        } else {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            Err(format!("RPC Activity upsert failed: {} - {}", status, text))
+        }
+    }
+
+    pub async fn upsert_app_usage_rpc(
+        &self,
+        token: &str,
+        member_id: i64,
+        project_id: Option<i64>,
+        process_name: &str,
+        seconds: i32,
+        sessions: i32,
+        recorded_at: &str,
+    ) -> Result<(), String> {
+        let url = format!("{}/rest/v1/rpc/upsert_app_usage", self.url);
+        let dt = chrono::DateTime::parse_from_rfc3339(recorded_at).map_err(|e| e.to_string())?;
+        let body = serde_json::json!({
+            "p_member_id": member_id,
+            "p_project_id": project_id,
+            "p_process_name": process_name,
+            "p_time_added": seconds,
+            "p_sessions_added": sessions,
+            "p_date": dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
+            "p_recorded_at": recorded_at,
+            "p_hourly_slot": get_hourly_slot_string_local(dt.with_timezone(&chrono::Utc))
+        });
+
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("RPC App usage sync failed: {}", response.status()))
+        }
+    }
+
+    pub async fn upsert_url_usage_rpc(
+        &self,
+        token: &str,
+        member_id: i64,
+        project_id: Option<i64>,
+        domain: &str,
+        title: &str,
+        url_full: &str,
+        seconds: i32,
+        recorded_at: &str,
+    ) -> Result<(), String> {
+        let url = format!("{}/rest/v1/rpc/upsert_url_usage", self.url);
+        let dt = chrono::DateTime::parse_from_rfc3339(recorded_at).map_err(|e| e.to_string())?;
+        let body = serde_json::json!({
+            "p_member_id": member_id,
+            "p_project_id": project_id,
+            "p_base_domain": domain,
+            "p_window_title": title,
+            "p_full_url": url_full,
+            "p_time_added": seconds,
+            "p_date": dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
+            "p_recorded_at": recorded_at,
+            "p_hourly_slot": get_hourly_slot_string_local(dt.with_timezone(&chrono::Utc))
+        });
+
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("RPC URL usage sync failed: {}", response.status()))
+        }
+    }
+
+    pub async fn get_screenshot_settings(
+        &self,
+        token: &str,
+        member_id: i64,
+        org_id: i64,
+    ) -> Result<ScreenshotSetting, String> {
+        // 1. Try member-specific override
+        let url_member = format!(
+            "{}/rest/v1/screenshot_settings?organization_id=eq.{}&organization_member_id=eq.{}&select=*",
+            self.url, org_id, member_id
+        );
+        let resp_member = self
+            .client
+            .get(url_member)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut settings_member = resp_member
+            .json::<Vec<ScreenshotSetting>>()
+            .await
+            .map_err(|e| e.to_string())?;
+        
+        if let Some(s) = settings_member.pop() {
+            return Ok(s);
+        }
+
+        // 2. Fallback to global setting (org match, member_id IS NULL)
+        let url_global = format!(
+            "{}/rest/v1/screenshot_settings?organization_id=eq.{}&organization_member_id=is.null&select=*",
+            self.url, org_id
+        );
+        let resp_global = self
+            .client
+            .get(url_global)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut settings_global = resp_global
+            .json::<Vec<ScreenshotSetting>>()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Some(s) = settings_global.pop() {
+            Ok(s)
+        } else {
+            Ok(ScreenshotSetting::default())
+        }
+    }
+
+    pub async fn sync_app_usage(&self, token: &str, logs: Vec<AppUsageLog>) -> Result<(), String> {
+        let url = format!("{}/rest/v1/app_usage_logs", self.url);
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Prefer", "resolution=merge-duplicates")
+            .json(&logs)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("App usage sync failed: {}", response.status()))
+        }
+    }
+
+    pub async fn sync_url_usage(&self, token: &str, logs: Vec<UrlUsageLog>) -> Result<(), String> {
+        let url = format!("{}/rest/v1/url_usage_logs", self.url);
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Prefer", "resolution=merge-duplicates")
+            .json(&logs)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("URL usage sync failed: {}", response.status()))
+        }
+    }
+
+    pub async fn get_org_stats(&self, token: &str, member_id: i64, org_id: i64) -> Result<i32, String> {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let time_entries_total = self
+            .get_time_entries_stats(token, member_id, &today, None)
+            .await
+            .unwrap_or(0);
+        let activities_total = self
+            .get_activities_stats(token, member_id, &today, None)
+            .await
+            .unwrap_or(0);
+
+        let mut activity_total = 0;
+        for project in self.get_projects_for_member(token, member_id, org_id).await.unwrap_or_default() {
+            activity_total += self
+                .get_activity_log_stats(token, member_id, &today, Some(project.id))
+                .await
+                .unwrap_or(0);
+        }
+
+        Ok(time_entries_total.max(activities_total).max(activity_total))
+    }
+
+    pub async fn get_project_stats(&self, token: &str, member_id: i64, project_id: i64) -> Result<i32, String> {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let time_entries_total = self
+            .get_time_entries_stats(token, member_id, &today, Some(project_id))
+            .await
+            .unwrap_or(0);
+        let activities_total = self
+            .get_activities_stats(token, member_id, &today, Some(project_id))
+            .await
+            .unwrap_or(0);
+        let activity_total = self
+            .get_activity_log_stats(token, member_id, &today, Some(project_id))
+            .await
+            .unwrap_or(0);
+
+        Ok(time_entries_total.max(activities_total).max(activity_total))
+    }
+
+    async fn get_activities_stats(
+        &self,
+        token: &str,
+        member_id: i64,
+        today: &str,
+        project_id: Option<i64>,
+    ) -> Result<i32, String> {
+        let mut url = format!(
+            "{}/rest/v1/activities?organization_member_id=eq.{}&activity_date=eq.{}&select=overall_seconds,duration_seconds,tracked_seconds,active_seconds,keyboard_seconds,mouse_seconds,time_slot",
+            self.url, member_id, today
+        );
+        if let Some(project_id) = project_id {
+            url.push_str(&format!("&project_id=eq.{}", project_id));
+        }
+        let response = self
+            .client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            let rows = response
+                .json::<Vec<serde_json::Value>>()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            use std::collections::HashMap;
+            let mut slot_map: HashMap<String, i32> = HashMap::new();
+
+            for row in rows {
+                let slot_raw = row["time_slot"].as_str().unwrap_or("unknown");
+                // Normalize slot to UTC RFC3339 string to avoid format mismatches (millis, Z vs +00:00)
+                let slot = if slot_raw != "unknown" {
+                    chrono::DateTime::parse_from_rfc3339(slot_raw)
+                        .map(|dt| dt.with_timezone(&chrono::Utc).to_rfc3339())
+                        .unwrap_or_else(|_| slot_raw.to_string())
+                } else {
+                    slot_raw.to_string()
+                };
+
+                let overall = row["overall_seconds"].as_i64().unwrap_or(0) as i32;
+                let duration = if overall > 0 {
+                    overall
+                } else {
+                    sum_seconds(std::slice::from_ref(&row), &["duration_seconds", "tracked_seconds", "active_seconds"])
+                };
+
+                let entry = slot_map.entry(slot).or_insert(0);
+                if duration > *entry {
+                    *entry = duration;
+                }
+            }
+
+            Ok(slot_map.values().sum())
+        } else {
+            Err(format!("Failed to fetch activities stats: {}", response.status()))
+        }
+    }
+
+    async fn get_time_entries_stats(
+        &self,
+        token: &str,
+        member_id: i64,
+        today: &str,
+        project_id: Option<i64>,
+    ) -> Result<i32, String> {
+        let mut url = format!(
+            "{}/rest/v1/time_entries?organization_member_id=eq.{}&entry_date=eq.{}&select=duration_seconds",
+            self.url, member_id, today
+        );
+        if let Some(project_id) = project_id {
+            url.push_str(&format!("&project_id=eq.{}", project_id));
+        }
+        let response = self
+            .client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            let logs = response
+                .json::<Vec<serde_json::Value>>()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            Ok(sum_seconds(&logs, &["duration_seconds", "tracked_seconds", "active_seconds"]))
+        } else {
+            Err(format!("Failed to fetch time_entries stats: {}", response.status()))
+        }
+    }
+
+    async fn get_activity_log_stats(
+        &self,
+        token: &str,
+        member_id: i64,
+        today: &str,
+        project_id: Option<i64>,
+    ) -> Result<i32, String> {
+        let mut url = format!(
+            "{}/rest/v1/activity_logs?organization_member_id=eq.{}&activity_date=eq.{}&select=duration_seconds,tracked_seconds,active_seconds",
+            self.url, member_id, today
+        );
+        if let Some(project_id) = project_id {
+            url.push_str(&format!("&project_id=eq.{}", project_id));
+        }
+        let response = self
+            .client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            let logs = response
+                .json::<Vec<serde_json::Value>>()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            Ok(sum_seconds(&logs, &["duration_seconds", "tracked_seconds", "active_seconds"]))
+        } else {
+            Err(format!("Failed to fetch activity_logs stats: {}", response.status()))
+        }
+    }
+}
+
+fn sum_seconds(rows: &[serde_json::Value], fields: &[&str]) -> i32 {
+    rows.iter()
+        .map(|row| {
+            fields
+                .iter()
+                .find_map(|field| row[*field].as_i64())
+                .unwrap_or(0) as i32
+        })
+        .sum()
+}
+
+
+
+pub struct AppState {
+    pub supabase: Arc<SupabaseClient>,
+    pub auth_token: Mutex<Option<String>>,
+    pub user_id: Mutex<Option<String>>,
+    pub member_id: std::sync::atomic::AtomicI64,
+    pub organization_id: std::sync::atomic::AtomicI64,
+    pub project_id: std::sync::atomic::AtomicI64,
+    pub task_id: std::sync::atomic::AtomicI64,
+    pub is_tracking: std::sync::atomic::AtomicBool,
+    pub timer_seconds: std::sync::atomic::AtomicI32,
+    pub _current_slot: Mutex<Option<String>>,
+    pub persistence: Mutex<Option<crate::persistence::PersistenceManager>>,
+    pub last_metric_sync: Mutex<chrono::DateTime<chrono::Utc>>,
+    pub is_idle_dialog_open: std::sync::atomic::AtomicBool,
+    pub minimize_to_tray: std::sync::atomic::AtomicBool,
+}
+
+
+pub fn get_ten_minute_slot_string_utc(now: chrono::DateTime<chrono::Utc>) -> String {
+    let minute = (now.minute() / 10) * 10;
+    now.with_minute(minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap().to_rfc3339()
+}
+
+pub fn get_hourly_slot_string_local(now_utc: chrono::DateTime<chrono::Utc>) -> String {
+    let local = now_utc.with_timezone(&chrono::Local);
+    let hour = local.hour();
+    format!("{:02}:00 - {:02}:00", hour, (hour + 1) % 24)
+}

@@ -1,0 +1,485 @@
+import { useState, useEffect, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Sidebar } from "./components/Sidebar";
+import { TaskList } from "./components/TaskList";
+import { listen } from "@tauri-apps/api/event";
+import { message } from "@tauri-apps/plugin-dialog";
+
+function App() {
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [error, setError] = useState("");
+
+  // Data state
+  const [organizations, setOrganizations] = useState<any[]>([]);
+  const [projects, setProjects] = useState<any[]>([]);
+  const [tasks, setTasks] = useState<any[]>([]);
+  const [selectedOrgId, setSelectedOrgId] = useState<number | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
+  const [userNickname, setUserNickname] = useState("");
+  const [recentProjects, setRecentProjects] = useState<any[]>([]);
+
+  // Stats state
+  const [secondsElapsed, setSecondsElapsed] = useState(0);
+  const [isTracking, setIsTracking] = useState(false);
+  const [showIdleModal, setShowIdleModal] = useState(false);
+  const [showPreferences, setShowPreferences] = useState(false);
+  const [minToTray, setMinToTray] = useState(true);
+  const [idleMins, setIdleMins] = useState(0);
+  const [sidebarWidth, setSidebarWidth] = useState(280);
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+
+  const timerRef = useRef<number | null>(null);
+  const orgSwitchSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!isResizingSidebar) return;
+    const handleMouseMove = (e: MouseEvent) => {
+      setSidebarWidth(Math.max(200, Math.min(480, e.clientX)));
+    };
+    const handleMouseUp = () => setIsResizingSidebar(false);
+    window.addEventListener("mousemove", handleMouseMove);
+    window.addEventListener("mouseup", handleMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", handleMouseMove);
+      window.removeEventListener("mouseup", handleMouseUp);
+    };
+  }, [isResizingSidebar]);
+
+  const resetSessionState = () => {
+    setIsAuthenticated(false);
+    setOrganizations([]);
+    setProjects([]);
+    setTasks([]);
+    setSelectedOrgId(null);
+    setSelectedProjectId(null);
+    setSelectedTaskId(null);
+    setSecondsElapsed(0);
+    setIsTracking(false);
+    setUserNickname("");
+    setRecentProjects([]);
+  };
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      invoke("set_active_ids", {
+        projectId: selectedProjectId || 0,
+        taskId: selectedTaskId || 0
+      }).catch(err => console.error("Failed to sync active IDs:", err));
+    }
+  }, [selectedProjectId, selectedTaskId, isAuthenticated]);
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      fetchOrganizations();
+    }
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    const unlisten = listen<number>("show-idle-prompt", (event) => {
+      setIdleMins(event.payload);
+      setShowIdleModal(true);
+    });
+    return () => {
+      unlisten.then(f => f());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isTracking) {
+      timerRef.current = window.setInterval(() => {
+        setSecondsElapsed(prev => prev + 1);
+        if (selectedProjectId) {
+          setProjects(prev => prev.map(p =>
+            p.id === selectedProjectId ? { ...p, total_seconds: (p.total_seconds || 0) + 1 } : p
+          ));
+        }
+      }, 1000);
+    } else {
+      if (timerRef.current) clearInterval(timerRef.current);
+    }
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, [isTracking, selectedProjectId]);
+
+
+  const fetchOrganizations = async () => {
+    try {
+      const data: any[] = await invoke("get_organizations");
+      setOrganizations(data);
+    } catch (err) {
+      console.error("Failed to fetch orgs:", err);
+      setOrganizations([]);
+    }
+  };
+
+  const fetchProjects = async (orgId: number, switchSeq?: number) => {
+    try {
+      const data: any[] = await invoke("get_projects", { orgId });
+      // Show projects immediately with 0:00 so list appears right away
+      const initialProjects = data.map((p) => ({ ...p, total_seconds: 0 }));
+      if (switchSeq !== undefined && orgSwitchSeqRef.current !== switchSeq) return [];
+      setProjects(initialProjects);
+      // Then update per-project stats in background without blocking UI
+      data.forEach(async (p) => {
+        try {
+          const total_seconds: number = await invoke("get_project_seconds", { projectId: p.id });
+          if (switchSeq !== undefined && orgSwitchSeqRef.current !== switchSeq) return;
+          setProjects(prev => prev.map(proj => proj.id === p.id ? { ...proj, total_seconds } : proj));
+        } catch {
+          // leave at 0
+        }
+      });
+      return initialProjects;
+    } catch (err) {
+      console.error("Failed to fetch projects:", err);
+      setProjects([]);
+      return [];
+    }
+  };
+
+
+
+  const fetchTasks = async (projectId: number, switchSeq?: number) => {
+    try {
+      const data: any[] = await invoke("get_tasks", { projectId });
+      if (switchSeq !== undefined && orgSwitchSeqRef.current !== switchSeq) return;
+      setTasks(data);
+    } catch (err) {
+      console.error("Failed to fetch tasks:", err);
+    }
+  };
+
+  const handleOrgChange = async (orgId: number, targetProjectId?: number) => {
+    const switchSeq = orgSwitchSeqRef.current + 1;
+    orgSwitchSeqRef.current = switchSeq;
+
+    // 1. Instant UI update
+    setSelectedOrgId(orgId);
+    setSelectedProjectId(null);
+    setSelectedTaskId(null);
+    setProjects([]);
+    setTasks([]);
+
+    if (isTracking) {
+      setIsTracking(false);
+      invoke("toggle_tracking", { enable: false }).catch(() => { });
+    }
+
+    try {
+      await invoke("write_log", { message: `Switching to org ${orgId} (Instant Mode)...` });
+      const selectedOrg = organizations.find((org) => org.id === orgId);
+      const memberId = selectedOrg?.member_id ?? selectedOrg?.memberId ?? null;
+
+      // START background switch - do NOT await here to keep UI snappy
+      const switchPromise = invoke("set_active_org", {
+        orgId: orgId,
+        currentSeconds: secondsElapsed,
+        memberId: memberId
+      });
+
+      // Fetch projects in parallel
+      const loadedProjectsPromise = fetchProjects(orgId, switchSeq);
+
+      const loadedProjects = await loadedProjectsPromise;
+      if (orgSwitchSeqRef.current !== switchSeq) return;
+
+      if (loadedProjects.length > 0) {
+        const nextProjectId = targetProjectId || loadedProjects[0].id;
+        setSelectedProjectId(nextProjectId);
+        fetchTasks(nextProjectId, switchSeq);
+      }
+
+      // Finalize switch and get precise sync numbers in background
+      await switchPromise;
+      const syncedSeconds: number = await invoke("get_timer_seconds");
+
+      if (orgSwitchSeqRef.current === switchSeq) {
+        setSecondsElapsed(syncedSeconds);
+        // Silently fetch remote stats to correct any local/client drift
+        invoke<number>("get_org_seconds", { orgId: orgId })
+          .then((remoteSeconds) => {
+            if (orgSwitchSeqRef.current === switchSeq) {
+              setSecondsElapsed(remoteSeconds);
+            }
+          })
+          .catch(() => { });
+      }
+    } catch (err: any) {
+      console.error("Org switch failed:", err);
+      await invoke("write_log", { message: `Org switch error: ${String(err)}` });
+    }
+  };
+
+
+
+  const handleProjectChange = (id: number) => {
+    setSelectedProjectId(id);
+    fetchTasks(id);
+
+    // Add to recent projects
+    const project = projects.find(p => p.id === id);
+    const org = organizations.find(o => o.id === selectedOrgId);
+    if (project && org) {
+      setRecentProjects(prev => {
+        const newItem = { id, name: project.name, org_id: org.id, org_name: org.name };
+        const filtered = prev.filter(p => p.id !== id);
+        return [newItem, ...filtered].slice(0, 3);
+      });
+    }
+  };
+
+  const handleToggleTracking = async () => {
+    if (!isTracking) {
+      if (!selectedOrgId || !selectedProjectId) {
+        const msg = "Please select an Organization and Project first.";
+        try {
+          await message(msg, { title: "Validation Error", kind: "warning" });
+        } catch (e) {
+          window.alert(msg);
+        }
+        return;
+      }
+    }
+    const newState = !isTracking;
+    setIsTracking(newState);
+    await invoke("toggle_tracking", { enable: newState });
+    await invoke("write_log", { message: newState ? "Tracking Started" : "Tracking Paused" });
+  };
+
+  const formatTime = (seconds: number) => {
+    const h = Math.floor(seconds / 3600).toString().padStart(2, "0");
+    const m = Math.floor((seconds % 3600) / 60).toString().padStart(2, "0");
+    const s = (seconds % 60).toString().padStart(2, "0");
+    return `${h}:${m}:${s}`;
+  };
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isLoggingIn) return;
+
+    setIsLoggingIn(true);
+    setError("");
+    try {
+      const result: any = await invoke("login", { email, password });
+      await invoke("write_log", { message: `User logged in: ${email}` });
+
+      // Load organizations
+      const orgs: any[] = await invoke("get_organizations");
+      setOrganizations(orgs);
+
+      // Extract user display name
+      const user = result.user;
+      const metadata = user?.user_metadata || {};
+      setUserNickname(metadata.full_name || metadata.display_name || email.split('@')[0]);
+      setProjects([]);
+      setTasks([]);
+      setSelectedOrgId(null);
+      setSelectedProjectId(null);
+      setSelectedTaskId(null);
+      setSecondsElapsed(0);
+      setIsAuthenticated(true);
+    } catch (err: any) {
+      resetSessionState();
+      setError("Login failed. Please check your credentials.");
+      try { await invoke("logout"); } catch (_) { }
+      await invoke("write_log", { message: `Login failure: ${String(err)}` });
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await invoke("logout");
+      setIsAuthenticated(false);
+      setSecondsElapsed(0);
+      setIsTracking(false);
+    } catch (err) {
+      console.error("Logout failed:", err);
+    }
+  };
+
+  const handleQuit = async () => {
+    await invoke("quit_app");
+  };
+
+  const handlePreferencesToggle = async (val: boolean) => {
+    setMinToTray(val);
+    await invoke("set_minimize_to_tray", { enable: val });
+  };
+
+  const handleIdleAction = async (result: "keep" | "discard" | "stop") => {
+    setShowIdleModal(false);
+    await invoke("handle_idle_result", { result });
+    if (result === "discard" || result === "stop") {
+      setIsTracking(false);
+    }
+    // If discard, we might want to refresh the timer
+    const newSeconds: number = await invoke("get_timer_seconds");
+    setSecondsElapsed(newSeconds);
+  };
+
+  if (!isAuthenticated) {
+    return (
+      <div className="login-container" style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center', background: '#f8f9fa' }}>
+        <div className="login-card" style={{ background: 'white', padding: '40px', borderRadius: '8px', boxShadow: '0 4px 12px rgba(0,0,0,0.1)', width: '400px' }}>
+          <h1 style={{ marginBottom: '20px', textAlign: 'center' }}>Absensi Tracker</h1>
+          <form onSubmit={handleLogin}>
+            <div style={{ marginBottom: '15px' }}>
+              <label style={{ display: 'block', fontSize: '12px', color: '#666' }}>Email</label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                style={{ width: '100%', padding: '10px', border: '1px solid #ddd', borderRadius: '4px' }}
+                disabled={isLoggingIn}
+                required
+              />
+            </div>
+            <div style={{ marginBottom: '20px' }}>
+              <label style={{ display: 'block', fontSize: '12px', color: '#666' }}>Password</label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                style={{ width: '100%', padding: '10px', border: '1px solid #ddd', borderRadius: '4px' }}
+                disabled={isLoggingIn}
+                required
+              />
+            </div>
+            {error && <p style={{ color: 'red', fontSize: '12px', marginBottom: '15px' }}>{error}</p>}
+            <button
+              type="submit"
+              disabled={isLoggingIn}
+              style={{
+                width: '100%',
+                padding: '12px',
+                background: isLoggingIn ? '#ccc' : '#007bff',
+                color: 'white',
+                border: 'none',
+                borderRadius: '4px',
+                cursor: isLoggingIn ? 'not-allowed' : 'pointer'
+              }}
+            >
+              {isLoggingIn ? "Logging in..." : "Login"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+
+  return (
+    <div className="app-container">
+      <Sidebar
+        organizations={organizations}
+        projects={projects}
+        selectedOrgId={selectedOrgId}
+        selectedProjectId={selectedProjectId}
+        onOrgChange={handleOrgChange}
+        onProjectChange={handleProjectChange}
+        timerDisplay={formatTime(secondsElapsed)}
+        isTracking={isTracking}
+        onToggleTracking={handleToggleTracking}
+        onRefresh={() => {
+          if (selectedOrgId) fetchProjects(selectedOrgId);
+          if (selectedProjectId) fetchTasks(selectedProjectId);
+        }}
+        width={sidebarWidth}
+      />
+      <div
+        className="sidebar-resizer"
+        onMouseDown={() => setIsResizingSidebar(true)}
+      />
+      <main className="main-content">
+        <TaskList
+          tasks={tasks}
+          selectedTaskId={selectedTaskId}
+          onTaskSelect={setSelectedTaskId}
+          projectName={projects.find(p => p.id === selectedProjectId)?.name || ""}
+          isTracking={isTracking}
+          onToggleTracking={handleToggleTracking}
+          userEmail={email}
+          onLogout={handleLogout}
+          onQuit={handleQuit}
+          onPreferences={() => setShowPreferences(true)}
+          selectedProjectId={selectedProjectId}
+          onTasksChange={setTasks}
+          userNickname={userNickname}
+          recentProjects={recentProjects}
+          onProjectNavigate={(orgId, projId) => {
+            handleOrgChange(orgId, projId);
+          }}
+        />
+      </main>
+
+      {showIdleModal && (
+        <div className="modal-overlay" style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+          background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000
+        }}>
+          <div className="modal-content" style={{
+            background: 'white', padding: '30px', borderRadius: '8px', width: '400px', textAlign: 'center'
+          }}>
+            <h2 style={{ color: '#333', marginBottom: '10px' }}>Idle time alert</h2>
+            <p style={{ color: '#666', marginBottom: '20px' }}>
+              YOU HAVE BEEN IDLE FOR<br />
+              <span style={{ fontSize: '24px', fontWeight: 'bold', color: '#007bff' }}>{idleMins} minutes</span>
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <button onClick={() => handleIdleAction("keep")} style={{ padding: '12px', background: '#28a745', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>
+                Yes, keep idle time
+              </button>
+              <button onClick={() => handleIdleAction("discard")} style={{ padding: '12px', background: '#dc3545', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>
+                No, discard idle time & Stop
+              </button>
+              <button onClick={() => handleIdleAction("stop")} style={{ padding: '12px', background: '#6c757d', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>
+                Just stop timer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showPreferences && (
+        <div className="modal-overlay" style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+          background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000
+        }}>
+          <div className="modal-content" style={{
+            background: 'white', padding: '30px', borderRadius: '8px', width: '400px'
+          }}>
+            <h2 style={{ color: '#333', marginBottom: '20px', textAlign: 'center' }}>Preferences</h2>
+            <div style={{ marginBottom: '25px', display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <input
+                type="checkbox"
+                id="minToTray"
+                checked={minToTray}
+                onChange={(e) => handlePreferencesToggle(e.target.checked)}
+              />
+              <label htmlFor="minToTray" style={{ fontSize: '14px', color: '#444', cursor: 'pointer' }}>
+                Minimize to Tray on Close
+              </label>
+            </div>
+            <p style={{ fontSize: '12px', color: '#888', marginBottom: '20px' }}>
+              If enabled, closing the window will hide the app to system tray instead of exiting.
+            </p>
+            <button
+              onClick={() => setShowPreferences(false)}
+              style={{ width: '100%', padding: '10px', background: '#007bff', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

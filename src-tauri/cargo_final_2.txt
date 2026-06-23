@@ -1,0 +1,16 @@
+warning: unused import: `UIElement`
+ --> src\tracking.rs:9:40
+  |
+9 | use uiautomation::core::{UIAutomation, UIElement};
+  |                                        ^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `TreeScope`
+  --> src\tracking.rs:11:27
+   |
+11 | use uiautomation::types::{TreeScope, UIProperty};
+   |                           ^^^^^^^^^
+
+warning: `tauri-app` (lib) generated 2 warnings (run `cargo fix --lib -p tauri-app` to apply 2 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.03s
