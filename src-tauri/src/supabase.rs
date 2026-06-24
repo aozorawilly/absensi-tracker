@@ -168,7 +168,7 @@ impl SupabaseClient {
 
     async fn get_projects_by_org(&self, token: &str, org_id: i64) -> Result<Vec<Project>, String> {
         let url = format!(
-            "{}/rest/v1/projects?organization_id=eq.{}&select=*",
+            "{}/rest/v1/projects?organization_id=eq.{}&status=eq.Active&select=*",
             self.url, org_id
         );
         let response = self

@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+use device_query::{DeviceQuery, DeviceState};
+
+
 pub struct ActivityCounter {
     pub keys_count: AtomicI32,
     pub clicks_count: AtomicI32,
@@ -79,23 +82,20 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                             .into_owned();
                         
                         let app_name = match raw_app.to_lowercase().as_str() {
-                            "chrome.exe" => "Google Chrome".to_string(),
-                            "msedge.exe" => "Microsoft Edge".to_string(),
-                            "firefox.exe" => "Mozilla Firefox".to_string(),
-                            "brave.exe" => "Brave".to_string(),
+                            "chrome.exe" | "chrome" => "Google Chrome".to_string(),
+                            "msedge.exe" | "msedge" => "Microsoft Edge".to_string(),
+                            "firefox.exe" | "firefox" => "Mozilla Firefox".to_string(),
+                            "brave.exe" | "brave" => "Brave".to_string(),
                             _ => raw_app.replace(".exe", ""),
                         };
                         
                         let lower_app = raw_app.to_lowercase();
 
-                    // --- REAL IDLE DETECTION (C# Parity) ---
-                    let last_input = get_last_input_time().unwrap_or(0);
-                    let now_ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
-                    let idle_ms = now_ms.saturating_sub(last_input);
-                    let idle_secs = (idle_ms / 1000) as i32;
+                    // --- CROSS-PLATFORM IDLE DETECTION ---
+                    let idle_secs = get_idle_seconds();
                     
                     // Update shared idle state for the UI popup
-                    c1.idle_seconds.store(idle_secs, Ordering::SeqCst);
+                    c1.idle_seconds.store(idle_secs as i32, Ordering::SeqCst);
 
                     // --- Noise Filter (Hubstaff-style) ---
                     let clean_title = clean_window_title(&title);
@@ -127,11 +127,17 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                             }
                         }
 
-                        // URL Tracking for Browsers
-                        if is_browser(&lower_app) {
-                            log_event(&format!("DEBUG: Browser detected: {}. Attempting URL extraction...", lower_app));
-                            if let Some(url) = get_browser_url(&lower_app, ext_state.clone()) {
-                                let (title_clean_final, domain, is_transient) = normalize_url(&clean_title, &url, &app_name);
+                        // --- URL Tracking (Windows Only for now via UIAutomation) ---
+                    let mut current_url = None;
+                    #[cfg(target_os = "windows")]
+                    {
+                        if lower_app.contains("chrome") || lower_app.contains("edge") || lower_app.contains("firefox") || lower_app.contains("brave") {
+                            current_url = get_browser_url(&lower_app, &title);
+                        }
+                    }
+                    
+                    if let Some(url) = current_url.or_else(|| ext_state.current_url.lock().unwrap().as_ref().map(|u| u.url.clone())) {
+                        let (title_clean_final, domain, is_transient) = normalize_url(&clean_title, &url, &app_name);
                                 
                                 if !ext_state.current_url.lock().unwrap().is_some() {
                                     log_event(&format!("URL Found SUCCESS (Final): {}", url));
@@ -159,10 +165,7 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                                     let entry = url_usage.entry(url).or_insert((title_clean_final, domain, 0));
                                     entry.2 += 1;
                                 }
-                            } else {
-                                log_event("DEBUG: get_browser_url returned None");
                             }
-                        }
                     }
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -170,87 +173,42 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
     });
 
     // 2. Thread for basic input tracking
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let c2 = counter.clone();
-        std::thread::spawn(move || {
-            let mut last_combined_tick = chrono::Local::now();
-            loop {
-                if c2.is_tracking.load(Ordering::SeqCst) {
-                    unsafe {
-                        let mut has_input_this_tick = false;
+    let c2 = counter.clone();
+    std::thread::spawn(move || {
+        let device_state = DeviceState::new();
+        let mut last_combined_tick = chrono::Local::now();
+        loop {
+            if c2.is_tracking.load(Ordering::SeqCst) {
+                let keys = device_state.get_keys();
+                let mouse = device_state.get_mouse();
+                
+                let mut has_input_this_tick = false;
 
-                        // KB Check
-                        let mut has_kb = false;
-                        for key in 0..255 {
-                            if GetAsyncKeyState(key as i32) as i16 & 0x8000u16 as i16 != 0 {
-                                if key >= 0x08 {
-                                    c2.keys_count.fetch_add(1, Ordering::SeqCst);
-                                    has_kb = true;
-                                    has_input_this_tick = true;
-                                }
-                            }
-                        }
-                        if has_kb {
-                            c2.idle_seconds.store(0, Ordering::SeqCst);
-                            let now = chrono::Local::now();
-                            let mut last = c2.last_kb_time.lock().unwrap();
-                            if (now - *last).num_seconds() >= 1 {
-                                c2.kb_active_seconds.fetch_add(1, Ordering::SeqCst);
-                                *last = now;
-                            }
-                        }
-
-                        // Mouse Check
-                        let mut has_mouse = false;
-                        if GetAsyncKeyState(VK_LBUTTON as i32) as i16 & 0x8000u16 as i16 != 0 
-                           || GetAsyncKeyState(VK_RBUTTON as i32) as i16 & 0x8000u16 as i16 != 0
-                           || GetAsyncKeyState(VK_MBUTTON as i32) as i16 & 0x8000u16 as i16 != 0 {
-                            c2.clicks_count.fetch_add(1, Ordering::SeqCst);
-                            has_mouse = true;
-                            has_input_this_tick = true;
-                        }
-
-                        // Mouse movement tracking
-                        let mut curr_pos = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-                        if GetCursorPos(&mut curr_pos) != 0 {
-                            let mut last_pos = c2.last_mouse_pos.lock().unwrap();
-                            if curr_pos.x != last_pos.0 || curr_pos.y != last_pos.1 {
-                                has_mouse = true;
-                                has_input_this_tick = true;
-                                *last_pos = (curr_pos.x, curr_pos.y);
-                            }
-                        }
-
-                        if has_mouse {
-                            c2.idle_seconds.store(0, Ordering::SeqCst);
-                            let now = chrono::Local::now();
-                            let mut last = c2.last_mouse_time.lock().unwrap();
-                            if (now - *last).num_seconds() >= 1 {
-                                c2.mouse_active_seconds.fetch_add(1, Ordering::SeqCst);
-                                *last = now;
-                            }
-                        }
-
-                        // Unified Activity Tracking (Prevents 100% bug by not over-counting overlapping input)
-                        if has_input_this_tick {
-                            let now = chrono::Local::now();
-                            if (now - last_combined_tick).num_seconds() >= 1 {
-                                c2.combined_active_seconds.fetch_add(1, Ordering::SeqCst);
-                                last_combined_tick = now;
-                            }
-                        }
-                    }
-                } else {
-                    // Reset combined tick if not tracking to ensure next start is clean
-                    last_combined_tick = chrono::Local::now();
+                if !keys.is_empty() {
+                    c2.keys_count.fetch_add(keys.len() as i32, Ordering::SeqCst);
+                    c2.idle_seconds.store(0, Ordering::SeqCst);
+                    c2.kb_active_seconds.fetch_add(1, Ordering::SeqCst);
+                    has_input_this_tick = true;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+
+                if mouse.button_pressed.iter().any(|&b| b) {
+                    c2.clicks_count.fetch_add(1, Ordering::SeqCst);
+                    c2.idle_seconds.store(0, Ordering::SeqCst);
+                    c2.mouse_active_seconds.fetch_add(1, Ordering::SeqCst);
+                    has_input_this_tick = true;
+                }
+
+                if has_input_this_tick {
+                    let now = chrono::Local::now();
+                    if (now - last_combined_tick).num_seconds() >= 1 {
+                        c2.combined_active_seconds.fetch_add(1, Ordering::SeqCst);
+                        last_combined_tick = now;
+                    }
+                }
             }
-        });
-    }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
 }
 
 fn is_noise_window(title: &str, lower_app: &str) -> bool {
@@ -369,184 +327,64 @@ fn clean_window_title(title: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn get_browser_url(_lower_app: &str, ext_state: Arc<crate::server::ExtensionState>) -> Option<String> {
-    // 0. Priority: Browser Extension
-    if let Some(url) = ext_state.current_url.lock().unwrap().clone() {
-        return Some(url.url);
+fn get_browser_url(app_name: &str, window_title: &str) -> Option<String> {
+    use uiautomation::UIAutomation;
+    use uiautomation::types::UIProperty;
+
+    let automation = UIAutomation::new().ok()?;
+    let root = automation.get_root_element().ok()?;
+    
+    // 1. Try finding by Name (Quickest)
+    let matcher = automation.create_matcher()
+        .from(root.clone())
+        .timeout(500)
+        .depth(10)
+        .name("Address and search bar");
+    
+    if let Ok(element) = matcher.find_first() {
+        if let Ok(v) = element.get_property_value(UIProperty::ValueValue) {
+            let val = v.get_string().unwrap_or_default();
+            if !val.is_empty() {
+                log_event(&format!("DEBUG URL SUCCESS: {}", val));
+                return Some(val);
+            }
+        }
     }
 
-    // 1. UI Automation Fallback
-    {
-        use uiautomation::controls::ControlType;
-        use uiautomation::core::UIAutomation;
-        use uiautomation::types::UIProperty;
+    // 2. Fallback for Firefox/others (Search all elements)
+    let all_elements = automation.create_matcher()
+        .from(root.clone())
+        .timeout(1000)
+        .depth(30)
+        .find_all();
 
-        let automation = match UIAutomation::new() {
-            Ok(a) => a,
-            Err(e) => {
-                log_event(&format!("URL Error: UIAutomation::new() failed: {}", e));
-                return None;
-            }
-        };
+    if let Ok(elements) = all_elements {
+        for element in &elements {
+            let name = element.get_name().unwrap_or_default();
+            let id = if let Ok(v) = element.get_property_value(UIProperty::AutomationId) {
+                v.get_string().unwrap_or_else(|_| v.to_string())
+            } else {
+                "".to_string()
+            };
 
-        // Get active window
-        let active = match get_active_window() {
-            Ok(a) => a,
-            Err(e) => {
-                log_event(&format!("URL Error: Failed to get active window: {:?}", e));
-                return None;
-            },
-        };
-        
-        // Parse HWND from string like "HWND(197602)"
-        let hwnd_str = active.window_id.clone();
-        let hwnd_val: isize = if hwnd_str.starts_with("HWND(") {
-            hwnd_str.trim_start_matches("HWND(").trim_end_matches(')').parse().unwrap_or(0)
-        } else {
-            hwnd_str.parse().unwrap_or(0)
-        };
+            let n_low = name.to_lowercase();
+            let id_low = id.to_lowercase();
 
-        if hwnd_val == 0 { 
-            log_event(&format!("URL Error: Could not parse HWND value from '{}'", active.window_id));
-            return None; 
-        }
-        
-        log_event(&format!("DEBUG URL: Parsed HWND={}", hwnd_val));
+            let is_address_bar = id_low == "urlbar-input"
+                || id_low == "urlbar"
+                || id_low == "addressedit61"
+                || id_low == "address-edit-box"
+                || n_low == "search or enter address"
+                || n_low == "address and search bar";
 
-        let root = match automation.element_from_handle(hwnd_val.into()) {
-            Ok(r) => { r },
-            Err(_) => {
-                log_event("DEBUG URL: element_from_handle failed, using desktop root");
-                automation.get_root_element().ok()?
-            }
-        };
-
-        let matcher = automation.create_matcher()
-            .from(root.clone())
-            .timeout(1500)
-            .depth(30)
-            .control_type(ControlType::Edit.into());
-        
-        let elements = matcher.find_all();
-        if let Ok(elements) = elements {
-            log_event(&format!("DEBUG URL: Found {} Edit controls", elements.len()));
-            let mut logged_count = 0;
-            for element in elements {
-                let name = element.get_name().unwrap_or_default();
-                let id = if let Ok(v) = element.get_property_value(UIProperty::AutomationId) { 
-                    v.get_string().unwrap_or_else(|_| v.to_string())
-                } else { 
-                    "".to_string() 
-                };
-                
-                if logged_count < 20 {
-                    log_event(&format!("URL Candidate: Name='{}', ID='{}'", name, id));
-                    logged_count += 1;
-                }
-
-                let n_low = name.to_lowercase();
-                let id_low = id.to_lowercase();
-                
-                let mut is_match = false;
-                if id_low == "addressedit61" || id_low == "address-edit-box" || id_low.contains("url") || id_low.contains("address") {
-                    is_match = true;
-                }
-                if !is_match {
-                    if n_low.contains("address") || n_low.contains("alamat") || n_low.contains("url") 
-                        || n_low.contains("penelusuran") || n_low.contains("pencarian") || n_low.contains("search") {
-                        is_match = true;
+            if is_address_bar {
+                if let Ok(v) = element.get_property_value(UIProperty::ValueValue) {
+                    let mut val = v.get_string().unwrap_or_default();
+                    if val.starts_with("STRING(") && val.ends_with(")") {
+                        val = val.trim_start_matches("STRING(").trim_end_matches(')').to_string();
                     }
-                }
-
-                if is_match {
-                    // Try multiple ways to get the URL
-                    let mut value = String::new();
-                    
-                    // 1. Standard Value
-                    if let Ok(v) = element.get_property_value(UIProperty::ValueValue) {
-                        value = v.get_string().unwrap_or_else(|_| v.to_string());
-                    }
-                    
-                    // 2. Legacy IAccessible Value
-                    if value.is_empty() {
-                         if let Ok(v) = element.get_property_value(UIProperty::LegacyIAccessibleValue) {
-                            value = v.get_string().unwrap_or_else(|_| v.to_string());
-                        }
-                    }
-                    
-                    // 3. Name (some browsers put URL in name)
-                    if value.is_empty() {
-                        value = name.clone();
-                    }
-
-                    // Clean up UIAutomation wrappers if any persist
-                    if value.starts_with("STRING(") && value.ends_with(")") {
-                        value = value.trim_start_matches("STRING(").trim_end_matches(')').to_string();
-                    }
-
-                    if !value.is_empty() && (value.contains(".") || value.contains("://") || value.contains("localhost") || value.contains("/")) {
-                        log_event(&format!("DEBUG URL SUCCESS: {}", value));
-                        return Some(value);
-                    } else {
-                        log_event(&format!("URL Candidate Rejected: value='{}'", value));
-                    }
-                }
-            }
-        } else {
-             log_event("DEBUG URL: find_all failed");
-        }
-
-        // === PASS 2: Firefox-specific (type-agnostic, by known ID/Name) ===
-        // Firefox does NOT expose its address bar as Edit type, so we search all elements
-        let all_elements = automation.create_matcher()
-            .from(root.clone())
-            .timeout(1000)
-            .depth(30)
-            .find_all();
-
-        if let Ok(elements) = all_elements {
-            log_event(&format!("DEBUG URL Pass2: Checking {} all-type elements", elements.len()));
-            for element in &elements {
-                let name = element.get_name().unwrap_or_default();
-                let id = if let Ok(v) = element.get_property_value(UIProperty::AutomationId) {
-                    v.get_string().unwrap_or_else(|_| v.to_string())
-                } else {
-                    "".to_string()
-                };
-
-                let n_low = name.to_lowercase();
-                let id_low = id.to_lowercase();
-
-                // Only match strong/specific address bar identifiers to avoid false positives
-                let is_address_bar = id_low == "urlbar-input"
-                    || id_low == "urlbar"
-                    || id_low == "addressedit61"
-                    || id_low == "address-edit-box"
-                    || n_low == "search or enter address"
-                    || n_low == "cari atau masukkan alamat"
-                    || n_low == "address and search bar";
-
-                if is_address_bar {
-                    log_event(&format!("Pass2 Match: Name='{}', ID='{}'", name, id));
-                    let mut value = String::new();
-
-                    if let Ok(v) = element.get_property_value(UIProperty::ValueValue) {
-                        value = v.get_string().unwrap_or_else(|_| v.to_string());
-                    }
-                    if value.is_empty() {
-                        if let Ok(v) = element.get_property_value(UIProperty::LegacyIAccessibleValue) {
-                            value = v.get_string().unwrap_or_else(|_| v.to_string());
-                        }
-                    }
-
-                    // Clean up wrappers
-                    if value.starts_with("STRING(") && value.ends_with(")") {
-                        value = value.trim_start_matches("STRING(").trim_end_matches(')').to_string();
-                    }
-
-                    if !value.is_empty() && (value.contains(".") || value.contains("://") || value.contains("/")) {
-                        log_event(&format!("DEBUG URL SUCCESS (Pass2): {}", value));
-                        return Some(value);
+                    if !val.is_empty() && (val.contains(".") || val.contains("://")) {
+                        return Some(val);
                     }
                 }
             }
@@ -556,18 +394,31 @@ fn get_browser_url(_lower_app: &str, ext_state: Arc<crate::server::ExtensionStat
     None
 }
 
-fn get_last_input_time() -> Option<u64> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    
-    let mut lii = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    unsafe {
-        if GetLastInputInfo(&mut lii) != 0 {
-            Some(lii.dwTime as u64)
-        } else {
-            None
+fn get_idle_seconds() -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        unsafe {
+            if GetLastInputInfo(&mut lii) != 0 {
+                let now_ms = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+                return now_ms.saturating_sub(lii.dwTime as u64) / 1000;
+            } else {
+                return 0;
+            }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, we use a manual tracking approach or X11 if available.
+        // For now, let's assume 0 to keep it compiling, and we'll implement X11 later.
+        0 
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    { 0 }
 }

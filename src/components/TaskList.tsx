@@ -132,6 +132,53 @@ export function TaskList({
         setEditingName(task.name);
     };
 
+    const handleCheckUpdate = async () => {
+        try {
+            const { check } = await import("@tauri-apps/plugin-updater");
+            const { relaunch } = await import("@tauri-apps/plugin-process");
+            const { ask, message } = await import("@tauri-apps/plugin-dialog");
+
+            const update = await check();
+            if (update) {
+                const confirmed = await ask(
+                    `Update ${update.version} is available. Release notes: ${update.body}`,
+                    { title: 'App Update Available', kind: 'info', okLabel: 'Update Now', cancelLabel: 'Later' }
+                );
+                if (confirmed) {
+                    await update.downloadAndInstall();
+                    await relaunch();
+                }
+            } else {
+                await message("You are on the latest version.", { title: 'No Update Found', kind: 'info' });
+            }
+        } catch (error) {
+            console.error("Update check failed:", error);
+            try {
+                const { message } = await import("@tauri-apps/plugin-dialog");
+                await message(`Gagal mengecek update: ${error}. Catatan: Fitur update biasanya hanya berjalan di versi produksi (Installer), bukan saat mode development.`, { title: 'Update Error', kind: 'error' });
+            } catch (innerError) {
+                console.error("Failed to show error dialog:", innerError);
+            }
+        }
+    };
+
+    const handleResetCache = async () => {
+        try {
+            const { ask, message } = await import("@tauri-apps/plugin-dialog");
+            const confirmed = await ask(
+                "Apakah Anda yakin ingin mereset cache timer? Ini akan mengembalikan angka timer hari ini ke 0 jika terjadi kesalahan sinkronisasi.",
+                { title: "Reset Timer Cache", kind: "warning" }
+            );
+            if (confirmed) {
+                const { invoke } = await import("@tauri-apps/api/core");
+                await invoke("clear_local_cache");
+                await message("Cache berhasil dibersihkan. Timer telah direset ke 0.", { title: "Berhasil" });
+            }
+        } catch (error) {
+            console.error("Failed to reset cache:", error);
+        }
+    };
+
     const handleColMouseDown = (e: React.MouseEvent) => {
         setIsResizingCol(true);
         e.preventDefault();
@@ -232,7 +279,8 @@ export function TaskList({
                                 <div className="menu-item" onClick={() => { onLogout(); setShowMenu(false); }}>Sign Out</div>
                                 <div className="menu-divider" />
                                 <div className="menu-item" onClick={() => { onPreferences(); setShowMenu(false); }}>Preferences...</div>
-                                <div className="menu-item" onClick={() => setShowMenu(false)}>Check for Updates</div>
+                                <div className="menu-item" onClick={() => { handleCheckUpdate(); setShowMenu(false); }}>Check for Updates</div>
+                                <div className="menu-item" onClick={() => { handleResetCache(); setShowMenu(false); }}>Reset Tracker Cache</div>
                                 <div className="menu-divider" />
                                 <div className="menu-item danger" onClick={() => { onQuit(); setShowMenu(false); }}>Quit App</div>
                             </div>
@@ -317,7 +365,9 @@ export function TaskList({
                                             </div>
                                         </div>
                                         <div className="task-col-created">
-                                            <span className="task-date">{formatDate(task.created_at)}</span>
+                                            <span className="task-date">
+                                                {formatDate(task.created_at).replace(/[()]/g, '')}
+                                            </span>
                                         </div>
                                         <div className="task-col-actions">
                                             <div className="row-actions">

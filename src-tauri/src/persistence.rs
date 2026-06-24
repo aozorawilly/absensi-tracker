@@ -4,13 +4,12 @@ use std::path::PathBuf;
 use tauri::Manager;
 use crate::models::{ActivityRecord, AppUsageLog, UrlUsageLog, ScreenshotRecord};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct LocalState {
-    pub accumulated_seconds: i32,
     pub last_update_date: String, // YYYY-MM-DD
     pub last_user_id: Option<String>,
     #[serde(default)]
-    pub organization_id: i64,
+    pub org_seconds: std::collections::HashMap<i64, i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -113,5 +112,9 @@ impl PersistenceManager {
 
     pub fn clear_queue(&self) {
         let _ = fs::remove_file(self.get_queue_path());
+    }
+
+    pub fn clear_state(&self) {
+        let _ = fs::remove_file(self.get_state_path());
     }
 }

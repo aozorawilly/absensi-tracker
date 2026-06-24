@@ -164,6 +164,7 @@ function App() {
     setSelectedTaskId(null);
     setProjects([]);
     setTasks([]);
+    setSecondsElapsed(0); // Reset timer display immediately
 
     if (isTracking) {
       setIsTracking(false);
@@ -388,6 +389,7 @@ function App() {
         isTracking={isTracking}
         onToggleTracking={handleToggleTracking}
         onRefresh={() => {
+          fetchOrganizations();
           if (selectedOrgId) fetchProjects(selectedOrgId);
           if (selectedProjectId) fetchTasks(selectedProjectId);
         }}

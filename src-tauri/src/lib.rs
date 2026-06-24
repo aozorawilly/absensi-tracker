@@ -74,23 +74,7 @@ async fn toggle_tracking(
             p_opt
         );
 
-        let date_str = chrono::Local::now().format("%Y-%m-%d").to_string();
-        
-        // FIX: Lepas lock user_id dengan cepat
-        let user_id = {
-            let guard = state.user_id.lock().await;
-            guard.clone()
-        };
-
-        if let Some(pm) = state.persistence.lock().await.as_ref() {
-            let ls = LocalState {
-                accumulated_seconds: state.timer_seconds.load(std::sync::atomic::Ordering::SeqCst),
-                last_update_date: date_str,
-                last_user_id: user_id,
-                organization_id: state.organization_id.load(std::sync::atomic::Ordering::SeqCst),
-            };
-            pm.save_state(&ls);
-        }
+        save_local_timer_state(&state).await;
     }
 
     log_event(&format!("Tracking toggled: {}", enable));
@@ -115,17 +99,35 @@ fn today_local() -> String {
 }
 
 async fn save_local_timer_state(state: &Arc<AppState>) {
+    let today = today_local();
+    let seconds = state.timer_seconds.load(std::sync::atomic::Ordering::SeqCst);
+    let org_id = state.organization_id.load(std::sync::atomic::Ordering::SeqCst);
     let user_id = {
         let guard = state.user_id.lock().await;
         guard.clone()
     };
-    if let Some(pm) = state.persistence.lock().await.as_ref() {
-        pm.save_state(&LocalState {
-            accumulated_seconds: state.timer_seconds.load(std::sync::atomic::Ordering::SeqCst),
-            last_update_date: today_local(),
-            last_user_id: user_id,
-            organization_id: state.organization_id.load(std::sync::atomic::Ordering::SeqCst),
+
+    if let Some(pm) = {
+        let mut g = state.persistence.lock().await;
+        g.take()
+    } {
+        let mut ls = pm.load_state().unwrap_or_else(|| LocalState {
+            last_update_date: today.clone(),
+            ..Default::default()
         });
+
+        if ls.last_update_date != today {
+            ls.org_seconds.clear();
+            ls.last_update_date = today;
+        }
+        ls.last_user_id = user_id;
+        if org_id != 0 {
+            ls.org_seconds.insert(org_id, seconds);
+        }
+        pm.save_state(&ls);
+        
+        let mut g = state.persistence.lock().await;
+        *g = Some(pm);
     }
 }
 
@@ -133,8 +135,8 @@ async fn get_cached_org_seconds(state: &Arc<AppState>, user_id: &str, org_id: i6
     if let Some(pm) = state.persistence.lock().await.as_ref() {
         if let Some(ls) = pm.load_state() {
             let is_same_user = ls.last_user_id.as_deref() == Some(user_id);
-            if ls.last_update_date == today_local() && is_same_user && ls.organization_id == org_id {
-                return ls.accumulated_seconds;
+            if ls.last_update_date == today_local() && is_same_user {
+                return *ls.org_seconds.get(&org_id).unwrap_or(&0);
             }
         }
     }
@@ -168,6 +170,15 @@ async fn get_organizations(state: State<'_, Arc<AppState>>) -> Result<Vec<Organi
         guard.clone().ok_or("Not authenticated")?
     };
     state.supabase.get_organizations(&token, &user_id).await
+}
+
+#[tauri::command]
+async fn clear_local_cache(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if let Some(pm) = state.persistence.lock().await.as_ref() {
+        pm.clear_state();
+    }
+    state.timer_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -528,20 +539,14 @@ async fn start_sync_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>, ha
         interval.tick().await;
         let now_local = chrono::Local::now();
 
-        if let Some(pm) = state.persistence.lock().await.as_ref() {
-            let last_stored = pm.load_state();
+        if let Some(_pm) = state.persistence.lock().await.as_ref() {
+            let last_stored = _pm.load_state();
             if let Some(ls) = last_stored {
                 let today = now_local.format("%Y-%m-%d").to_string();
                 if ls.last_update_date != today {
                     log_event(&format!("Midnight detected ({} -> {}). Resetting timer.", ls.last_update_date, today));
                     state.timer_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
-                    
-                    pm.save_state(&LocalState {
-                        accumulated_seconds: 0,
-                        last_update_date: today,
-                        last_user_id: ls.last_user_id,
-                        organization_id: ls.organization_id,
-                    });
+                    save_local_timer_state(&state).await;
                 }
             }
         }
@@ -623,14 +628,7 @@ async fn sync_internal(
 
     state.timer_seconds.fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
 
-    if let Some(pm) = state.persistence.lock().await.as_ref() {
-        pm.save_state(&LocalState {
-            accumulated_seconds: state.timer_seconds.load(std::sync::atomic::Ordering::SeqCst),
-            last_update_date: date_str.clone(),
-            last_user_id: Some(user_id.to_string()),
-            organization_id: state.organization_id.load(std::sync::atomic::Ordering::SeqCst),
-        });
-    }
+    save_local_timer_state(state).await;
 
     if state.supabase.is_network_available() {
         flush_offline_queue(state.clone(), token.to_string()).await;
@@ -876,20 +874,27 @@ pub fn run() {
     start_tracking(counter.clone(), extension_state.clone());
     start_server(extension_state.clone());
 
+    let gitlab_token = std::env::var("GITLAB_TOKEN").unwrap_or_default();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(
+            tauri_plugin_updater::Builder::new()
+                .header("Private-Token", gitlab_token)
+                .unwrap()
+                .build(),
+        )
         .manage(app_state.clone())
         .manage(counter.clone())
         .manage(extension_state)
         .setup(move |app| {
             app_state.minimize_to_tray.store(true, std::sync::atomic::Ordering::SeqCst);
             let pm = PersistenceManager::new(&app.handle());
-            if let Some(ls) = pm.load_state() {
-                if ls.last_update_date == chrono::Local::now().format("%Y-%m-%d").to_string() {
-                    app_state.timer_seconds.store(ls.accumulated_seconds, std::sync::atomic::Ordering::SeqCst);
-                    log_event(&format!("Restored timer: {}s", ls.accumulated_seconds));
-                }
+            if let Some(_ls) = pm.load_state() {
+                // Don't restore a global timer from just anything at startup anymore.
+                // It will be loaded per-org when an org is selected/switched.
             }
             
             {
@@ -987,6 +992,8 @@ pub fn run() {
             login,
             get_activity,
             get_projects,
+            get_project_seconds,
+            clear_local_cache,
             get_tasks,
             take_screenshot,
             get_organizations,
@@ -1001,7 +1008,6 @@ pub fn run() {
             quit_app,
             set_minimize_to_tray,
             get_org_seconds,
-            get_project_seconds,
             create_task,
             update_task,
             delete_task
