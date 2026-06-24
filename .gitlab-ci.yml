@@ -8,6 +8,8 @@ variables:
 
 build:linux:
   stage: build
+  tags:
+    - nodejs
   image: ubuntu:22.04
   before_script:
     - apt-get update && apt-get install -y curl build-essential wget
