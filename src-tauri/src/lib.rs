@@ -6,7 +6,7 @@ mod supabase;
 mod tracking;
 mod persistence;
 
-use crate::logging::{get_recent_logs, log_event};
+use crate::logging::{get_recent_logs, log_event, init_logger};
 use crate::models::{Organization, Project, TaskModel, AppUsageLog, UrlUsageLog, ActivityRecord};
 use crate::server::{start_server, ExtensionState};
 use crate::supabase::{AppState, SupabaseClient};
@@ -182,15 +182,65 @@ async fn clear_local_cache(state: State<'_, Arc<AppState>>) -> Result<(), String
 }
 
 #[tauri::command]
+async fn get_org_seconds(
+    org_id: i64, 
+    member_id: Option<i64>,
+    state: State<'_, Arc<AppState>>
+) -> Result<i32, String> {
+    // FIX: Ambil value token & user_id dalam scope super pendek
+    let credentials = {
+        let token_guard = state.auth_token.lock().await;
+        let user_id_guard = state.user_id.lock().await;
+        match (token_guard.as_ref(), user_id_guard.as_ref()) {
+            (Some(t), Some(u)) => Some((t.clone(), u.clone())),
+            _ => None,
+        }
+    };
+
+    let (token, user_id) = credentials.ok_or("Not authenticated")?;
+    let member_id = member_id.unwrap_or_else(|| state.member_id.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(get_org_seconds_with_local_fallback(&state, &token, &user_id, member_id, org_id).await)
+}
+
+#[tauri::command]
+async fn get_project_seconds(
+    project_id: i64, 
+    member_id: Option<i64>,
+    state: State<'_, Arc<AppState>>
+) -> Result<i32, String> {
+    let credentials = {
+        let token_guard = state.auth_token.lock().await;
+        let user_id_guard = state.user_id.lock().await;
+        match (token_guard.as_ref(), user_id_guard.as_ref()) {
+            (Some(t), Some(u)) => Some((t.clone(), u.clone())),
+            _ => None,
+        }
+    };
+
+    let (token, user_id) = credentials.ok_or("Not authenticated")?;
+    let member_id = member_id.unwrap_or_else(|| state.member_id.load(Ordering::SeqCst));
+    let org_id = state.organization_id.load(Ordering::SeqCst);
+    
+    // Remote stats
+    let remote_seconds = state.supabase.get_project_stats(&token, member_id, project_id).await.unwrap_or(0);
+    
+    // Local fallback - not yet implemented for projects, use 0
+    let local_seconds = 0;
+    
+    Ok(std::cmp::max(remote_seconds, local_seconds))
+}
+
+#[tauri::command]
 async fn get_projects(
     org_id: i64,
+    member_id: Option<i64>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<Project>, String> {
     let token = {
         let guard = state.auth_token.lock().await;
         guard.clone().ok_or("Not authenticated")?
     };
-    let member_id = state.member_id.load(std::sync::atomic::Ordering::SeqCst);
+    let member_id = member_id.unwrap_or_else(|| state.member_id.load(std::sync::atomic::Ordering::SeqCst));
     state.supabase.get_projects_for_member(&token, member_id, org_id).await
 }
 
@@ -292,44 +342,6 @@ async fn get_org_seconds_with_local_fallback(
             local_seconds
         }
     }
-}
-
-#[tauri::command]
-async fn get_org_seconds(org_id: i64, state: State<'_, Arc<AppState>>) -> Result<i32, String> {
-    // FIX: Ambil value token & user_id dalam scope super pendek
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
-    let user_id = {
-        let guard = state.user_id.lock().await;
-        guard.clone().ok_or("No user ID")?
-    };
-    
-    let member_id = state.supabase.get_member_id(&token, &user_id, org_id).await?;
-    let seconds = get_org_seconds_with_local_fallback(state.inner(), &token, &user_id, member_id, org_id).await;
-    if state.organization_id.load(std::sync::atomic::Ordering::SeqCst) == org_id {
-        state.timer_seconds.store(seconds, std::sync::atomic::Ordering::SeqCst);
-        save_local_timer_state(state.inner()).await;
-    }
-    Ok(seconds)
-}
-
-#[tauri::command]
-async fn get_project_seconds(
-    project_id: i64,
-    state: State<'_, Arc<AppState>>,
-) -> Result<i32, String> {
-    // FIX: Cegah blocking lock
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
-    let member_id = state.member_id.load(std::sync::atomic::Ordering::SeqCst);
-    if member_id == 0 {
-        return Ok(0);
-    }
-    Ok(state.supabase.get_project_stats(&token, member_id, project_id).await.unwrap_or(0))
 }
 
 #[tauri::command]
@@ -843,8 +855,17 @@ async fn start_screenshot_loop(state: Arc<AppState>) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = dotenvy::dotenv();
-    let supabase_url = std::env::var("SUPABASE_URL").expect("SUPABASE_URL must be set in .env or environment");
-    let supabase_key = std::env::var("SUPABASE_KEY").expect("SUPABASE_KEY must be set in .env or environment");
+    let supabase_url = std::env::var("SUPABASE_URL")
+        .or_else(|_| {
+            option_env!("SUPABASE_URL").map(String::from).ok_or("MISSING")
+        })
+        .unwrap_or_else(|_| "https://oxkuxwkehinhyxfsauqe.supabase.co".to_string());
+        
+    let supabase_key = std::env::var("SUPABASE_KEY")
+        .or_else(|_| {
+            option_env!("SUPABASE_KEY").map(String::from).ok_or("MISSING")
+        })
+        .unwrap_or_else(|_| "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im94a3V4d2tlaGluaHl4ZnNhdXFlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NTc5NDYxOTMsImV4cCI6MjA3MzUyMjE5M30.g3BjGtZCSFxnBDwMWkaM2mEcnCkoDL92fvTP_gUgR20".to_string());
 
     let supabase_client = Arc::new(SupabaseClient::new(supabase_url, supabase_key));
 
@@ -890,6 +911,7 @@ pub fn run() {
         .manage(counter.clone())
         .manage(extension_state)
         .setup(move |app| {
+            init_logger(&app.handle());
             app_state.minimize_to_tray.store(true, std::sync::atomic::Ordering::SeqCst);
             let pm = PersistenceManager::new(&app.handle());
             if let Some(_ls) = pm.load_state() {
@@ -914,7 +936,11 @@ pub fn run() {
                 start_screenshot_loop(ss_state).await;
             });
 
-            let window = app.get_webview_window("main").unwrap();
+            let window = app.get_webview_window("main")
+                .expect("CRITICAL: Main window label 'main' not found in config.");
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
             let window_clone = window.clone();
             let app_state_close = app_state.clone();
             window.on_window_event(move |event| {
@@ -951,7 +977,8 @@ pub fn run() {
             let tray_menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 
             let _tray = TrayIconBuilder::new()
-                .icon(app.default_window_icon().unwrap().clone())
+                .icon(app.default_window_icon().cloned()
+                    .expect("CRITICAL: No default window icon found."))
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {

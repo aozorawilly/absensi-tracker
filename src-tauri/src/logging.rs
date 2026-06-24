@@ -1,11 +1,23 @@
 use chrono::Local;
 use std::fs::OpenOptions;
 use std::io::Write;
+use tauri::Manager;
 
-fn get_log_path() -> std::path::PathBuf {
-    // Write to project root for now, as agreed.
-    // In production, this should be in the AppData/Local folder.
-    std::path::PathBuf::from("../sync_logs.txt")
+use std::sync::OnceLock;
+use std::path::PathBuf;
+
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn init_logger(app_handle: &tauri::AppHandle) {
+    if let Ok(path) = app_handle.path().app_data_dir() {
+        let _ = std::fs::create_dir_all(&path);
+        let log_file = path.join("sync_logs.txt");
+        let _ = LOG_PATH.set(log_file);
+    }
+}
+
+fn get_log_path() -> PathBuf {
+    LOG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("sync_logs.txt"))
 }
 
 pub fn log_event(message: &str) {

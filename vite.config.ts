@@ -5,7 +5,7 @@ import react from "@vitejs/plugin-react";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
-export default defineConfig(async () => ({
+export default defineConfig({
   plugins: [react()],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
@@ -29,4 +29,11 @@ export default defineConfig(async () => ({
       ignored: ["**/src-tauri/**"],
     },
   },
-}));
+  // 4. Ensure production build outputs correctly for Tauri bundling
+  build: {
+    // Tauri supports ES2021
+    target: ["es2021", "chrome105", "safari13"],
+    // explicitly set output dir to match tauri.conf.json frontendDist
+    outDir: "dist",
+  },
+});

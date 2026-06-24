@@ -119,7 +119,10 @@ function App() {
 
   const fetchProjects = async (orgId: number, switchSeq?: number) => {
     try {
-      const data: any[] = await invoke("get_projects", { orgId });
+      const selectedOrg = organizations.find((org) => org.id === orgId);
+      const memberId = selectedOrg?.member_id ?? selectedOrg?.memberId ?? null;
+
+      const data: any[] = await invoke("get_projects", { orgId, memberId });
       // Show projects immediately with 0:00 so list appears right away
       const initialProjects = data.map((p) => ({ ...p, total_seconds: 0 }));
       if (switchSeq !== undefined && orgSwitchSeqRef.current !== switchSeq) return [];
@@ -127,7 +130,7 @@ function App() {
       // Then update per-project stats in background without blocking UI
       data.forEach(async (p) => {
         try {
-          const total_seconds: number = await invoke("get_project_seconds", { projectId: p.id });
+          const total_seconds: number = await invoke("get_project_seconds", { projectId: p.id, memberId });
           if (switchSeq !== undefined && orgSwitchSeqRef.current !== switchSeq) return;
           setProjects(prev => prev.map(proj => proj.id === p.id ? { ...proj, total_seconds } : proj));
         } catch {
@@ -202,7 +205,7 @@ function App() {
       if (orgSwitchSeqRef.current === switchSeq) {
         setSecondsElapsed(syncedSeconds);
         // Silently fetch remote stats to correct any local/client drift
-        invoke<number>("get_org_seconds", { orgId: orgId })
+        invoke<number>("get_org_seconds", { orgId: orgId, memberId })
           .then((remoteSeconds) => {
             if (orgSwitchSeqRef.current === switchSeq) {
               setSecondsElapsed(remoteSeconds);
