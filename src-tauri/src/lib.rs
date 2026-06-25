@@ -489,8 +489,31 @@ fn set_minimize_to_tray(enable: bool, state: State<'_, Arc<AppState>>) {
 }
 
 #[tauri::command]
-async fn logout(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+async fn logout(
+    state: State<'_, Arc<AppState>>,
+    counter: State<'_, Arc<ActivityCounter>>,
+    handle: tauri::AppHandle,
+) -> Result<(), String> {
+    // 1. Immediately Stop Tracking
     state.is_tracking.store(false, std::sync::atomic::Ordering::SeqCst);
+    counter.is_tracking.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 2. Perform Final Sync before wiping session so progress is saved
+    let member_id = state.member_id.load(std::sync::atomic::Ordering::SeqCst);
+    let project_id = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
+    let p_opt = if project_id != 0 { Some(project_id) } else { None };
+
+    if member_id != 0 {
+        perform_sync_with_context(
+            &state, 
+            &counter, 
+            &handle, 
+            Some(member_id), 
+            Some(p_opt)
+        ).await;
+    }
+
+    // 3. Clear persistent and memory state
     {
         let mut p_lock = state.persistence.lock().await;
         if let Some(pm) = p_lock.as_ref() {
@@ -513,7 +536,8 @@ async fn logout(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.project_id.store(0, std::sync::atomic::Ordering::SeqCst);
     state.task_id.store(0, std::sync::atomic::Ordering::SeqCst);
     state.timer_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
-    log_event("User logged out. State reset.");
+
+    log_event("User logged out. Progress synced and session cleared.");
     Ok(())
 }
 
