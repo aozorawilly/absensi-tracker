@@ -14,7 +14,7 @@ cache:
 build:linux:
   stage: build
   tags:
-    - server4 # <--- Disesuaikan dengan tag Runner UBIG kamu
+    - nodejs # <--- Disesuaikan dengan tag Runner UBIG kamu
   before_script:
     # 1. CEK DOCKER: Mendeteksi apakah di server shell terpasang Docker daemon
     - echo "=== Mengecek Ketersediaan Docker di Server ==="
