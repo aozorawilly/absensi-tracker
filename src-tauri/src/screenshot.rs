@@ -2,6 +2,16 @@ use crate::logging::log_event;
 use screenshots::image::DynamicImage;
 use screenshots::Screen;
 
+#[cfg(target_os = "linux")]
+#[zbus::proxy(
+    interface = "org.gnome.Shell.Screenshot",
+    default_service = "org.gnome.Shell.Screenshot",
+    default_path = "/org/gnome/Shell/Screenshot"
+)]
+trait GNOMEScreenshot {
+    fn screenshot(&self, include_cursor: bool, flash: bool, filename: &str) -> zbus::Result<(bool, String)>;
+}
+
 /// Captures all screens and returns a list of JPEG buffers (one per screen).
 pub fn capture_screen(blur_factor: Option<u32>) -> Option<Vec<Vec<u8>>> {
     let screens = Screen::all().ok()?;
@@ -57,6 +67,33 @@ pub fn capture_screen(blur_factor: Option<u32>) -> Option<Vec<Vec<u8>>> {
     }
 
     if all_screens_data.is_empty() {
+        // Fallback or specific implementation for Linux silent screenshots
+        #[cfg(target_os = "linux")]
+        {
+            let temp_path = format!("{}/temp_ss.png", std::env::temp_dir().to_string_lossy());
+            let result: zbus::Result<(bool, String)> = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async {
+                    let connection = zbus::Connection::session().await?;
+                    let proxy = GNOMEScreenshotProxy::new(&connection).await?;
+                    proxy.screenshot(true, false, &temp_path).await
+                });
+
+            if let Ok((success, path)) = result {
+                if success {
+                    if let Ok(img) = screenshots::image::open(&path) {
+                        let mut jpeg_data = Vec::new();
+                        let mut encoder = screenshots::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_data, 60);
+                        if encoder.encode_image(&img).is_ok() {
+                            log_event("Captured silent screenshot via GNOME D-Bus");
+                            let _ = std::fs::remove_file(&path);
+                            return Some(vec![jpeg_data]);
+                        }
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
         None
     } else {
         Some(all_screens_data)

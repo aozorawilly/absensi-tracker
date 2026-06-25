@@ -167,10 +167,15 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
         let mut last_kb_tick = chrono::Local::now();
         let mut last_mouse_tick = chrono::Local::now();
         let mut last_combined_tick = chrono::Local::now();
+        
+        // Initial mouse position
+        let mut last_mouse_pos = device_state.get_mouse().coords;
+
         loop {
             if c2.is_tracking.load(Ordering::SeqCst) {
                 let keys = device_state.get_keys();
                 let mouse = device_state.get_mouse();
+                let current_mouse_pos = mouse.coords;
                 
                 let mut has_input_this_tick = false;
 
@@ -188,8 +193,13 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                     has_input_this_tick = true;
                 }
 
-                if mouse.button_pressed.iter().any(|&b| b) {
-                    c2.clicks_count.fetch_add(1, Ordering::SeqCst);
+                let mouse_clicked = mouse.button_pressed.iter().any(|&b| b);
+                let mouse_moved = current_mouse_pos != last_mouse_pos;
+
+                if mouse_clicked || mouse_moved {
+                    if mouse_clicked {
+                        c2.clicks_count.fetch_add(1, Ordering::SeqCst);
+                    }
                     c2.idle_seconds.store(0, Ordering::SeqCst);
                     
                     // Increment mouse_active_seconds only once per second
@@ -199,6 +209,7 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                         last_mouse_tick = now;
                     }
                     has_input_this_tick = true;
+                    last_mouse_pos = current_mouse_pos;
                 }
 
                 if has_input_this_tick {
@@ -398,6 +409,16 @@ fn get_browser_url(app_name: &str, window_title: &str) -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
+#[zbus::proxy(
+    interface = "org.gnome.Mutter.IdleMonitor",
+    default_service = "org.gnome.Mutter.IdleMonitor",
+    default_path = "/org/gnome/Mutter/IdleMonitor/Core"
+)]
+trait GNOMEIdleMonitor {
+    fn get_idletime(&self) -> zbus::Result<u64>;
+}
+
 fn get_idle_seconds() -> u64 {
     #[cfg(target_os = "windows")]
     {
@@ -418,9 +439,28 @@ fn get_idle_seconds() -> u64 {
 
     #[cfg(target_os = "linux")]
     {
-        // On Linux, we use a manual tracking approach or X11 if available.
-        // For now, let's assume 0 to keep it compiling, and we'll implement X11 later.
-        0 
+        let result: zbus::Result<u64> = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async {
+                let connection = zbus::Connection::session().await?;
+                let proxy = GNOMEIdleMonitorProxy::new(&connection).await?;
+                let idle_ms = proxy.get_idletime().await?;
+                Ok(idle_ms)
+            });
+
+        match result {
+            Ok(ms) => ms / 1000,
+            Err(_) => {
+                // Fallback to xprintidle for non-GNOME X11
+                if let Ok(output) = std::process::Command::new("xprintidle").output() {
+                    let time_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if let Ok(ms) = time_str.parse::<u64>() {
+                        return ms / 1000;
+                    }
+                }
+                0
+            }
+        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]

@@ -56,4 +56,5 @@ uiautomation = "0.16"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux specific dependencies (if any not covered by generic crates)
 # Note: active-win-pos-rs handles X11 internally if enabled
+zbus = { version = "4.4", features = ["tokio"] }
 
