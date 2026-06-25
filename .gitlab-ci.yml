@@ -11,96 +11,96 @@ cache:
     - node_modules/
     - src-tauri/target/
 
-build:linux:
-  stage: build
-  tags:
-    - nodejs # <--- Disesuaikan dengan tag Runner UBIG kamu
-  before_script:
-    # 1. CEK DOCKER: Mendeteksi apakah di server shell terpasang Docker daemon
-    - echo "=== Mengecek Ketersediaan Docker di Server ==="
-    - |
-      if command -v docker &> /dev/null; then
-        echo "Docker ditemukan!"
-        docker --version
-        docker info || echo "Docker Service ada, tapi user runner tidak memiliki izin akses (bukan group docker)."
-      else
-        echo "Docker TIDAK ditemukan di server ini (Murni Shell)."
-      fi
-    - echo "==============================================="
+# build:linux:
+#   stage: build
+#   tags:
+#     - nodejs # <--- Disesuaikan dengan tag Runner UBIG kamu
+#   before_script:
+#     # 1. CEK DOCKER: Mendeteksi apakah di server shell terpasang Docker daemon
+#     - echo "=== Mengecek Ketersediaan Docker di Server ==="
+#     - |
+#       if command -v docker &> /dev/null; then
+#         echo "Docker ditemukan!"
+#         docker --version
+#         docker info || echo "Docker Service ada, tapi user runner tidak memiliki izin akses (bukan group docker)."
+#       else
+#         echo "Docker TIDAK ditemukan di server ini (Murni Shell)."
+#       fi
+#     - echo "==============================================="
 
-    # 2. Load PATH Cargo secara global ke environment CI
-    - export PATH="$HOME/.cargo/bin:$PATH"
+#     # 2. Load PATH Cargo secara global ke environment CI
+#     - export PATH="$HOME/.cargo/bin:$PATH"
     
-    # 3. Cek apakah Rust/Cargo sudah terinstall di server, jika belum baru install otomatis
-    - |
-      if ! command -v cargo &> /dev/null; then
-        echo "Rust tidak ditemukan, memulai instalasi Rustup..."
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-        source $HOME/.cargo/env
-      else
-        echo "Rust sudah terpasang: $(cargo --version)"
-      fi
+#     # 3. Cek apakah Rust/Cargo sudah terinstall di server, jika belum baru install otomatis
+#     - |
+#       if ! command -v cargo &> /dev/null; then
+#         echo "Rust tidak ditemukan, memulai instalasi Rustup..."
+#         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+#         source $HOME/.cargo/env
+#       else
+#         echo "Rust sudah terpasang: $(cargo --version)"
+#       fi
 
-    # 4. Pastikan target compiler Linux sudah siap
-    - rustup target add x86_64-unknown-linux-gnu
+#     # 4. Pastikan target compiler Linux sudah siap
+#     - rustup target add x86_64-unknown-linux-gnu
 
-  script:
-    # Jalankan install dependensi frontend & jalankan build Tauri (.deb & .AppImage)
-    - npm install
-    - npm run tauri build
+#   script:
+#     # Jalankan install dependensi frontend & jalankan build Tauri (.deb & .AppImage)
+#     - npm install
+#     - npm run tauri build
   
-  artifacts:
-    name: "absensi-tracker-linux-$CI_COMMIT_REF_NAME"
-    paths:
-      # Jalur file output installer Linux bundle Tauri
-      - src-tauri/target/release/bundle/appimage/*.AppImage
-      - src-tauri/target/release/bundle/deb/*.deb
-    expire_in: 1 month
-  only:
-    - main
-    - dev
-    - tags
+#   artifacts:
+#     name: "absensi-tracker-linux-$CI_COMMIT_REF_NAME"
+#     paths:
+#       # Jalur file output installer Linux bundle Tauri
+#       - src-tauri/target/release/bundle/appimage/*.AppImage
+#       - src-tauri/target/release/bundle/deb/*.deb
+#     expire_in: 1 month
+#   only:
+#     - main
+#     - dev
+#     - tags
 
-build:arch:
-  stage: build
-  tags:
-    - nodejs
-  before_script:
-    - echo "=== Memastikan Tools Kompresi ZSTD Siap ==="
-    - if ! command -v zstd &> /dev/null; then sudo apt-get update && sudo apt-get install -y zstd; fi
-  script:
-    - echo "=== Memulai Pembungkusan Paket Manual untuk Arch Linux ==="
-    - mkdir -p pkg_structure/usr/bin
-    - cp src-tauri/target/release/tauri-app pkg_structure/usr/bin/absensi-tracker || cp src-tauri/target/release/app-desktop pkg_structure/usr/bin/absensi-tracker
-    - chmod +x pkg_structure/usr/bin/absensi-tracker
-    - |
-      cat << EOF > pkg_structure/.PKGINFO
-      pkgname = absensi-tracker
-      pkgver = 0.1.0
-      pkgrel = 1
-      pkgdesc = Aplikasi Absensi Tracker UBIG dengan Fitur Cerdas
-      url = https://gitlab.ubig.id
-      builddate = $(date +%s)
-      packager = UBIG CI-CD <admin@ubig.id>
-      size = $(du -sb pkg_structure/usr/bin/absensi-tracker | awk '{print $1}')
-      arch = x86_64
-      depend = gtk3
-      depend = webkit2gtk
-      depend = libappindicator-gtk3
-      EOF
-    - cd pkg_structure
-    - tar -I 'zstd -c -T0 --ultra -20' -cf ../absensi-tracker-0.1.0-1-x86_64.pkg.tar.zst .PKGINFO usr/
-    - cd ..
-    - echo "=== Paket Arch (.pkg.tar.zst) Berhasil Dirakit! ==="
-  artifacts:
-    name: "absensi-tracker-arch-$CI_COMMIT_REF_NAME"
-    paths:
-      - ./*.pkg.tar.zst
-    expire_in: 1 month
-  only:
-    - main
-    - dev
-    - tags
+# build:arch:
+#   stage: build
+#   tags:
+#     - nodejs
+#   before_script:
+#     - echo "=== Memastikan Tools Kompresi ZSTD Siap ==="
+#     - if ! command -v zstd &> /dev/null; then sudo apt-get update && sudo apt-get install -y zstd; fi
+#   script:
+#     - echo "=== Memulai Pembungkusan Paket Manual untuk Arch Linux ==="
+#     - mkdir -p pkg_structure/usr/bin
+#     - cp src-tauri/target/release/tauri-app pkg_structure/usr/bin/absensi-tracker || cp src-tauri/target/release/app-desktop pkg_structure/usr/bin/absensi-tracker
+#     - chmod +x pkg_structure/usr/bin/absensi-tracker
+#     - |
+#       cat << EOF > pkg_structure/.PKGINFO
+#       pkgname = absensi-tracker
+#       pkgver = 0.1.0
+#       pkgrel = 1
+#       pkgdesc = Aplikasi Absensi Tracker UBIG dengan Fitur Cerdas
+#       url = https://gitlab.ubig.id
+#       builddate = $(date +%s)
+#       packager = UBIG CI-CD <admin@ubig.id>
+#       size = $(du -sb pkg_structure/usr/bin/absensi-tracker | awk '{print $1}')
+#       arch = x86_64
+#       depend = gtk3
+#       depend = webkit2gtk
+#       depend = libappindicator-gtk3
+#       EOF
+#     - cd pkg_structure
+#     - tar -I 'zstd -c -T0 --ultra -20' -cf ../absensi-tracker-0.1.0-1-x86_64.pkg.tar.zst .PKGINFO usr/
+#     - cd ..
+#     - echo "=== Paket Arch (.pkg.tar.zst) Berhasil Dirakit! ==="
+#   artifacts:
+#     name: "absensi-tracker-arch-$CI_COMMIT_REF_NAME"
+#     paths:
+#       - ./*.pkg.tar.zst
+#     expire_in: 1 month
+#   only:
+#     - main
+#     - dev
+#     - tags
 
 # ===========================================================================
 # TAMBAHAN: JOB UNTUK FEDORA (MENGHASILKAN NATIVE .RPM DI RUNNER UBUNTU)
@@ -111,8 +111,8 @@ build:fedora:
     - nodejs # Menggunakan runner shell UBIG yang sama
   before_script:
     - echo "=== Memasang Alat Perakit Paket RPM ==="
-    # Kita install rpm dan rpmbuild versi debian untuk membuat arsitektur RPM
-    - sudo apt-get update && sudo apt-get install -y rpm binutils
+    # HAPUS SUDO: Karena runner UBIG berjalan langsung sebagai root, langsung panggil apt-get
+    - apt-get update && apt-get install -y rpm binutils
   script:
     - echo "=== Memulai Pembungkusan Paket Manual untuk Fedora (.rpm) ==="
     
@@ -135,9 +135,6 @@ build:fedora:
       URL:            https://gitlab.ubig.id
       Requires:       gtk3, webkit2gtk4.0, libappindicator-gtk3
       
-      %description
-      Aplikasi Desktop Tracker Absensi dan Produktivitas Kerja untuk Internal UBIG.
-      
       %files
       /usr/bin/absensi-tracker
       
@@ -146,7 +143,7 @@ build:fedora:
       - Initial manual packaging release for Fedora
       EOF
 
-    # 4. Jalankan perintah kompilasi paket RPM tanpa perlu re-compile binary-nya
+    # 4. Jalankan perintah kompilasi paket RPM
     - rpmbuild --define "_topdir $CI_PROJECT_DIR/rpmbuild" -bb rpmbuild/SPECS/absensi-tracker.spec
     
     # 5. Pindahkan hasil jadi RPM ke root folder biar gampang diambil artifact
@@ -162,24 +159,3 @@ build:fedora:
     - main
     - dev
     - tags
-
-# ---------------------------------------------------------------------------
-# NOTE UNTUK WINDOWS: Jika nanti Admin UBIG sudah menyediakan Windows Runner,
-# cukup hapus tanda pagar (#) pada baris di bawah ini untuk mengaktifkannya.
-# ---------------------------------------------------------------------------
-# build:windows:
-#   stage: build
-#   tags:
-#     - windows
-#   script:
-#     - npm install
-#     - npm run tauri build
-#   artifacts:
-#     name: "absensi-tracker-windows-$CI_COMMIT_REF_NAME"
-#     paths:
-#       - src-tauri/target/release/bundle/nsis/*.exe
-#     expire_in: 1 month
-#   only:
-#     - main
-#     - dev
-#     - tags
