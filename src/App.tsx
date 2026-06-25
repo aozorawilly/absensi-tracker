@@ -111,12 +111,16 @@ function App() {
   }, [isAuthenticated]);
 
   useEffect(() => {
-    const unlisten = listen<number>("show-idle-prompt", (event) => {
+    const unlistenPrompt = listen<number>("show-idle-prompt", (event) => {
       setIdleMins(event.payload);
       setShowIdleModal(true);
     });
+    const unlistenUpdate = listen<number>("update-idle-time", (event) => {
+      setIdleMins(event.payload);
+    });
     return () => {
-      unlisten.then(f => f());
+      unlistenPrompt.then(f => f());
+      unlistenUpdate.then(f => f());
     };
   }, []);
 

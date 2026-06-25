@@ -170,12 +170,14 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
         
         // Initial mouse position
         let mut last_mouse_pos = device_state.get_mouse().coords;
+        let mut last_sys_idle = get_idle_seconds();
 
         loop {
             if c2.is_tracking.load(Ordering::SeqCst) {
                 let keys = device_state.get_keys();
                 let mouse = device_state.get_mouse();
                 let current_mouse_pos = mouse.coords;
+                let current_sys_idle = get_idle_seconds();
                 
                 let mut has_input_this_tick = false;
 
@@ -195,8 +197,10 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
 
                 let mouse_clicked = mouse.button_pressed.iter().any(|&b| b);
                 let mouse_moved = current_mouse_pos != last_mouse_pos;
+                // If system idle is 0, it means there is systemic input (could be scroll)
+                let sys_active_proxy = current_sys_idle == 0 && last_sys_idle > 0;
 
-                if mouse_clicked || mouse_moved {
+                if mouse_clicked || mouse_moved || sys_active_proxy {
                     if mouse_clicked {
                         c2.clicks_count.fetch_add(1, Ordering::SeqCst);
                     }
@@ -211,6 +215,7 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                     has_input_this_tick = true;
                     last_mouse_pos = current_mouse_pos;
                 }
+                last_sys_idle = current_sys_idle;
 
                 if has_input_this_tick {
                     let now = chrono::Local::now();

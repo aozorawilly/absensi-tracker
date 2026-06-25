@@ -888,11 +888,21 @@ async fn perform_sync_with_context(
 ) {
     let now_utc = chrono::Utc::now();
     let idle_secs = counter.idle_seconds.load(std::sync::atomic::Ordering::SeqCst);
-    if idle_secs >= 120 && !state.is_idle_dialog_open.load(std::sync::atomic::Ordering::SeqCst) {
-        state.is_idle_dialog_open.store(true, std::sync::atomic::Ordering::SeqCst);
+    
+    // Threshold changed from 120s (2m) to 1200s (20m)
+    if idle_secs >= 1200 {
+        let is_open = state.is_idle_dialog_open.load(std::sync::atomic::Ordering::SeqCst);
         let idle_mins = idle_secs / 60;
+        
+        // Always emit or emit update if already open
         use tauri::Emitter;
-        let _ = handle.emit("show-idle-prompt", idle_mins);
+        if !is_open {
+            state.is_idle_dialog_open.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = handle.emit("show-idle-prompt", idle_mins);
+        } else {
+            // Send update to frontend to increment minutes in the modal
+            let _ = handle.emit("update-idle-time", idle_mins);
+        }
     }
 
     // FIX: Scope Token & User ID super pendek agar tidak mengunci loop sync
