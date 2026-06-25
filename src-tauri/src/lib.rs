@@ -107,10 +107,8 @@ async fn save_local_timer_state(state: &Arc<AppState>) {
         guard.clone()
     };
 
-    if let Some(pm) = {
-        let mut g = state.persistence.lock().await;
-        g.take()
-    } {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
         let mut ls = pm.load_state().unwrap_or_else(|| LocalState {
             last_update_date: today.clone(),
             ..Default::default()
@@ -125,9 +123,6 @@ async fn save_local_timer_state(state: &Arc<AppState>) {
             ls.org_seconds.insert(org_id, seconds);
         }
         pm.save_state(&ls);
-        
-        let mut g = state.persistence.lock().await;
-        *g = Some(pm);
     }
 }
 
@@ -176,8 +171,10 @@ async fn get_organizations(state: State<'_, Arc<AppState>>) -> Result<Vec<Organi
 async fn clear_local_cache(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     if let Some(pm) = state.persistence.lock().await.as_ref() {
         pm.clear_state();
+        pm.clear_queue();
     }
     state.timer_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
+    state.slot_seconds_sent.lock().unwrap().clear();
     Ok(())
 }
 
@@ -217,9 +214,9 @@ async fn get_project_seconds(
         }
     };
 
-    let (token, user_id) = credentials.ok_or("Not authenticated")?;
+    let (token, _user_id) = credentials.ok_or("Not authenticated")?;
     let member_id = member_id.unwrap_or_else(|| state.member_id.load(Ordering::SeqCst));
-    let org_id = state.organization_id.load(Ordering::SeqCst);
+    let _org_id = state.organization_id.load(Ordering::SeqCst);
     
     // Remote stats
     let remote_seconds = state.supabase.get_project_stats(&token, member_id, project_id).await.unwrap_or(0);
@@ -494,7 +491,7 @@ fn write_log(message: String) {
 async fn flush_offline_queue(state: Arc<AppState>, token: String) {
     let p_lock = state.persistence.lock().await;
     if let Some(pm) = p_lock.as_ref() {
-        let queue = pm.load_queue();
+        let mut queue = pm.load_queue();
         if queue.screenshots.is_empty() && queue.activities.is_empty() && queue.usage_batches.is_empty() {
             return;
         }
@@ -502,43 +499,98 @@ async fn flush_offline_queue(state: Arc<AppState>, token: String) {
         log_event(&format!("Flushing offline queue ({} shots, {} activities, {} usage batches)...", 
             queue.screenshots.len(), queue.activities.len(), queue.usage_batches.len()));
 
-        let mut all_success = true;
+        let mut changed = false;
 
-        for act in &queue.activities {
-            if let Err(e) = state.supabase.upsert_activity_rpc(
-                &token, act.organization_member_id, act.project_id, &act.time_slot, 
-                act.duration_seconds, act.keyboard_seconds, act.mouse_seconds, 0, 0
-            ).await {
-                log_event(&format!("Queue: Activity sync failed: {}", e));
-                all_success = false;
-            }
-        }
-
-        for batch in &queue.usage_batches {
-            let member_id = state.member_id.load(std::sync::atomic::Ordering::SeqCst);
-            for app in &batch.app_usage {
-                let _ = state.supabase.upsert_app_usage_rpc(&token, member_id, app.project_id, &app.app_name, app.time_spent_seconds, app.sessions_added, &batch.recorded_at).await;
-            }
-            for url in &batch.url_usage {
-                let _ = state.supabase.upsert_url_usage_rpc(&token, member_id, url.project_id, &url.domain, &url.title, &url.url, url.time_spent_seconds, &batch.recorded_at).await;
-            }
-        }
-
-        for shot in &queue.screenshots {
-            match state.supabase.upload_screenshot(&token, shot.metadata.organization_member_id, shot.data.clone()).await {
-                Ok(url) => {
-                    let mut meta = shot.metadata.clone();
-                    meta.full_url = url.clone();
-                    meta.thumb_url = url;
-                    let _ = state.supabase.register_screenshot(&token, meta).await;
+        // 1. Process Activities
+        if !queue.activities.is_empty() {
+            let mut successful_indices = Vec::new();
+            for (i, act) in queue.activities.iter().enumerate() {
+                if let Ok(_) = state.supabase.upsert_activity_rpc(
+                    &token, act.organization_member_id, act.project_id, &act.time_slot, 
+                    act.duration_seconds, act.keyboard_seconds, act.mouse_seconds, 0, 0
+                ).await {
+                    successful_indices.push(i);
+                } else {
+                    // Stop on first error for this category to preserve order if needed
+                    break;
                 }
-                Err(_) => { all_success = false; }
+            }
+            if !successful_indices.is_empty() {
+                changed = true;
+                for &i in successful_indices.iter().rev() {
+                    queue.activities.remove(i);
+                }
             }
         }
 
-        if all_success {
-            pm.clear_queue();
-            log_event("Offline queue flushed successfully.");
+        // 2. Process Usage Batches
+        if !queue.usage_batches.is_empty() {
+            let mut successful_indices = Vec::new();
+            let member_id = state.member_id.load(std::sync::atomic::Ordering::SeqCst);
+            for (i, batch) in queue.usage_batches.iter().enumerate() {
+                let mut batch_success = true;
+                for app in &batch.app_usage {
+                    if let Err(_) = state.supabase.upsert_app_usage_rpc(&token, member_id, app.project_id, &app.app_name, app.time_spent_seconds, app.sessions_added, &batch.recorded_at).await {
+                        batch_success = false;
+                        break;
+                    }
+                }
+                if batch_success {
+                    for url in &batch.url_usage {
+                        if let Err(_) = state.supabase.upsert_url_usage_rpc(&token, member_id, url.project_id, &url.domain, &url.title, &url.url, url.time_spent_seconds, &batch.recorded_at).await {
+                            batch_success = false;
+                            break;
+                        }
+                    }
+                }
+
+                if batch_success {
+                    successful_indices.push(i);
+                } else {
+                    break;
+                }
+            }
+            if !successful_indices.is_empty() {
+                changed = true;
+                for &i in successful_indices.iter().rev() {
+                    queue.usage_batches.remove(i);
+                }
+            }
+        }
+
+        // 3. Process Screenshots
+        if !queue.screenshots.is_empty() {
+            let mut successful_indices = Vec::new();
+            for (i, shot) in queue.screenshots.iter().enumerate() {
+                match state.supabase.upload_screenshot(&token, shot.metadata.organization_member_id, shot.data.clone()).await {
+                    Ok(url) => {
+                        let mut meta = shot.metadata.clone();
+                        meta.full_url = url.clone();
+                        meta.thumb_url = url;
+                        if let Ok(_) = state.supabase.register_screenshot(&token, meta).await {
+                            successful_indices.push(i);
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(_) => { break; }
+                }
+            }
+            if !successful_indices.is_empty() {
+                changed = true;
+                for &i in successful_indices.iter().rev() {
+                    queue.screenshots.remove(i);
+                }
+            }
+        }
+
+        if changed {
+            pm.save_queue(&queue);
+            if queue.screenshots.is_empty() && queue.activities.is_empty() && queue.usage_batches.is_empty() {
+                log_event("Offline queue fully cleared.");
+            } else {
+                log_event("Offline queue partially flushed.");
+            }
         }
     }
 }
@@ -558,6 +610,8 @@ async fn start_sync_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>, ha
                 if ls.last_update_date != today {
                     log_event(&format!("Midnight detected ({} -> {}). Resetting timer.", ls.last_update_date, today));
                     state.timer_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
+                    // Reset slot tracking so next day starts fresh
+                    state.slot_seconds_sent.lock().unwrap().clear();
                     save_local_timer_state(&state).await;
                 }
             }
@@ -573,7 +627,7 @@ async fn sync_internal(
     member_id: i64,
     p_opt: Option<i64>,
     now_utc: chrono::DateTime<chrono::Utc>,
-    user_id: &str,
+    _user_id: &str,
 ) {
     let date_str = now_utc.format("%Y-%m-%d").to_string();
     let ten_min_slot = crate::supabase::get_ten_minute_slot_string_utc(now_utc);
@@ -583,7 +637,26 @@ async fn sync_internal(
         .with_nanosecond(0).unwrap()
         .to_rfc3339();
 
-    let delta = counter.tracked_seconds_since_sync.swap(0, Ordering::SeqCst);
+    let raw_delta = counter.tracked_seconds_since_sync.swap(0, Ordering::SeqCst);
+    
+    // IDEMPOTENCY: Compute net-new seconds for this specific time slot.
+    // If this slot was already partially sent (e.g. after a retry), only send the new increment.
+    let net_delta = {
+        let mut map = state.slot_seconds_sent.lock().unwrap();
+        let already_sent = *map.get(&ten_min_slot).unwrap_or(&0);
+        let new_total = already_sent + raw_delta;
+        // Cap at 600 seconds (max possible in a 10-minute slot)
+        let capped_total = new_total.min(600);
+        let net_new = capped_total - already_sent;
+        map.insert(ten_min_slot.clone(), capped_total);
+        net_new.max(0) // never send negative
+    };
+
+    // Update global daily timer by raw_delta (local counter is always accurate)
+    state.timer_seconds.fetch_add(raw_delta, std::sync::atomic::Ordering::SeqCst);
+    let delta = net_delta;
+    
+    log_event(&format!("Sync Slot: {} | Delta: {}s | Raw: {}s | NewTotal: {}s", ten_min_slot, delta, raw_delta, net_delta));
     
     // Safety: ensure we updated last_sync timestamp even if delta is from counter
     {
@@ -638,35 +711,89 @@ async fn sync_internal(
     let mouse_secs = counter.mouse_active_seconds.swap(0, std::sync::atomic::Ordering::SeqCst);
     let unified_active_secs = counter.combined_active_seconds.swap(0, std::sync::atomic::Ordering::SeqCst);
 
-    state.timer_seconds.fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
+    // We NO LONGER fetch_add(delta) locally here.
+    // Instead, we trust the server to do the addition, 
+    // and we fetch the new total in perform_sync_with_context 
+    // to snap our local timer_seconds to the server's truth.
 
     save_local_timer_state(state).await;
 
     if state.supabase.is_network_available() {
-        flush_offline_queue(state.clone(), token.to_string()).await;
-            // FIX: To prevent the 100% activity bug on the web (which sums kbd + mouse),
-            // we distribute the unified_active_secs proportionally between kbd and mouse.
-            // This ensures (send_kb + send_mouse) == unified_active_secs <= delta.
-            let total_raw = kb_secs + mouse_secs;
-            let (send_kb, send_mouse) = if total_raw > 0 {
-                let ratio = unified_active_secs as f32 / total_raw as f32;
-                let sk = (kb_secs as f32 * ratio).round() as i32;
-                // Use subtraction for the second one to avoid rounding drift
-                let sm = unified_active_secs - sk;
-                (sk, sm)
-            } else {
-                (0, 0)
-            };
-            
-            let _ = state.supabase.upsert_activity_rpc(token, member_id, p_opt, &ten_min_slot, delta, send_kb, send_mouse, keys, clicks).await;
-        for app in app_records {
-            let _ = state.supabase.upsert_app_usage_rpc(token, member_id, p_opt, &app.app_name, app.time_spent_seconds, app.sessions_added, &iso_recorded).await;
+        let mut any_error = false;
+        
+        let total_raw = kb_secs + mouse_secs;
+        let (send_kb, send_mouse) = if total_raw > 0 {
+            let ratio = unified_active_secs as f32 / total_raw as f32;
+            let sk = (kb_secs as f32 * ratio).round() as i32;
+            let sm = unified_active_secs - sk;
+            (sk, sm)
+        } else {
+            (0, 0)
+        };
+        
+        // 1. Sync Activity
+        if delta > 0 || keys > 0 || clicks > 0 {
+            if let Err(e) = state.supabase.upsert_activity_rpc(token, member_id, p_opt, &ten_min_slot, delta, send_kb, send_mouse, keys, clicks).await {
+                log_event(&format!("Activity sync failed, will save offline: {}", e));
+                any_error = true;
+            }
         }
-        for url in url_records {
-            let _ = state.supabase.upsert_url_usage_rpc(token, member_id, p_opt, &url.domain, &url.title, &url.url, url.time_spent_seconds, &iso_recorded).await;
+        
+        // 2. Sync App Usage
+        let mut failed_apps = Vec::new();
+        for app in app_records.clone() {
+            if let Err(e) = state.supabase.upsert_app_usage_rpc(token, member_id, p_opt, &app.app_name, app.time_spent_seconds, app.sessions_added, &iso_recorded).await {
+                 log_event(&format!("App usage sync failed for {}: {}", app.app_name, e));
+                 failed_apps.push(app);
+                 any_error = true;
+            }
+        }
+        
+        // 3. Sync URL Usage
+        let mut failed_urls = Vec::new();
+        for url in url_records.clone() {
+            if let Err(e) = state.supabase.upsert_url_usage_rpc(token, member_id, p_opt, &url.domain, &url.title, &url.url, url.time_spent_seconds, &iso_recorded).await {
+                log_event(&format!("URL usage sync failed for {}: {}", url.domain, e));
+                failed_urls.push(url);
+                any_error = true;
+            }
+        }
+        
+        if !any_error {
+            // Success! We can even flush the queue here if we want, but it's handled in perform_sync
+            return;
+        }
+        
+        // If there were any errors, we save the FAILED parts back to offline queue
+        if let Some(pm) = state.persistence.lock().await.as_ref() {
+            if any_error {
+                // If activity failed, add it back
+                pm.add_activity(ActivityRecord {
+                    id: None,
+                    organization_member_id: member_id,
+                    project_id: p_opt,
+                    activity_date: date_str.clone(),
+                    time_slot: ten_min_slot.clone(), // FIX: use 10-min slot, not hour-pinned
+                    starts_at: iso_recorded.clone(),
+                    keyboard_seconds: kb_secs,
+                    mouse_seconds: mouse_secs,
+                    active_seconds: delta,
+                    tracked_seconds: delta,
+                    duration_seconds: delta,
+                    client_type: "desktop".to_string(),
+                });
+                // If usage failed, add them back
+                if !failed_apps.is_empty() || !failed_urls.is_empty() {
+                    pm.add_usage(crate::persistence::OfflineUsage {
+                        app_usage: failed_apps,
+                        url_usage: failed_urls,
+                        recorded_at: iso_recorded,
+                    });
+                }
+            }
         }
     } else if let Some(pm) = state.persistence.lock().await.as_ref() {
-        if keys > 0 || clicks > 0 || kb_secs > 0 || mouse_secs > 0 {
+        if keys > 0 || clicks > 0 || kb_secs > 0 || mouse_secs > 0 || delta > 0 {
             pm.add_activity(ActivityRecord {
                 id: None,
                 organization_member_id: member_id,
@@ -719,18 +846,42 @@ async fn perform_sync_with_context(
     };
 
     if let Some((token, user_id)) = credentials {
-        let is_tracking = state.is_tracking.load(std::sync::atomic::Ordering::SeqCst);
         let member_id = override_member_id.unwrap_or_else(|| state.member_id.load(std::sync::atomic::Ordering::SeqCst));
-        
-        if (is_tracking || counter.keys_count.load(std::sync::atomic::Ordering::SeqCst) > 0) && member_id != 0 {
-            let p_opt = match override_project_id {
-                Some(p) => p,
-                None => {
-                    let pid = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
-                    if pid != 0 { Some(pid) } else { None }
-                }
-            };
+        if member_id == 0 { return; }
+
+        let is_tracking = state.is_tracking.load(std::sync::atomic::Ordering::SeqCst);
+        let p_opt = match override_project_id {
+            Some(p) => p,
+            None => {
+                let pid = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
+                if pid != 0 { Some(pid) } else { None }
+            }
+        };
+
+        // 1. Sync metrics to server (Delta sync)
+        if is_tracking || counter.keys_count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             sync_internal(state, counter, &token, member_id, p_opt, now_utc, &user_id).await;
+        }
+
+        // 2. Snap to Server (Reverse sync) - ensures desktop matches web
+        if state.supabase.is_network_available() {
+            // STEP A: Flush old offline data FIRST so the server has everything before we read
+            flush_offline_queue(state.clone(), token.to_string()).await;
+
+            // STEP B: Now read the settled, authoritative total from the server
+            let org_id = state.organization_id.load(std::sync::atomic::Ordering::SeqCst);
+            let server_total = if let Some(pid) = p_opt {
+                state.supabase.get_project_stats(&token, member_id, pid).await.ok()
+            } else if org_id != 0 {
+                state.supabase.get_org_stats(&token, member_id, org_id).await.ok()
+            } else {
+                None
+            };
+
+            if let Some(total) = server_total {
+                state.timer_seconds.store(total, std::sync::atomic::Ordering::SeqCst);
+                log_event(&format!("Timer snapped to server: {}s", total));
+            }
         }
     }
 }
@@ -754,6 +905,7 @@ fn spawn_background_sync_with_context(
 async fn start_screenshot_loop(state: Arc<AppState>) {
     let mut pending_shots: Vec<chrono::DateTime<chrono::Local>> = Vec::new();
     let mut current_block_start: Option<chrono::DateTime<chrono::Local>> = None;
+    let mut cached_settings: Option<crate::models::ScreenshotSetting> = None;
 
     loop {
         // FIX FATAL: Mengambil clone token dengan instant scope, lock langsung di-drop!
@@ -768,13 +920,16 @@ async fn start_screenshot_loop(state: Arc<AppState>) {
             let org_id = state.organization_id.load(std::sync::atomic::Ordering::SeqCst);
 
             if is_tracking && member_id != 0 && org_id != 0 {
-                if let Ok(settings) = state.supabase.get_screenshot_settings(&token, member_id, org_id).await {
-                    if settings.is_enabled {
-                        let now = chrono::Local::now();
-                        let block_minute = (now.minute() / 10) * 10;
-                        let block_start = now.with_minute(block_minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap();
-                        
-                        if current_block_start != Some(block_start) {
+                let now = chrono::Local::now();
+                let block_minute = (now.minute() / 10) * 10;
+                let block_start = now.with_minute(block_minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap();
+                
+                // FIX: Cache settings to avoid 3600 API calls per hour.
+                // Fetch settings once per 10-minute block or when org changes.
+                if current_block_start != Some(block_start) || cached_settings.is_none() {
+                    if let Ok(settings) = state.supabase.get_screenshot_settings(&token, member_id, org_id).await {
+                        cached_settings = Some(settings.clone());
+                        if settings.is_enabled {
                             current_block_start = Some(block_start);
                             pending_shots.clear();
                             
@@ -794,7 +949,11 @@ async fn start_screenshot_loop(state: Arc<AppState>) {
                                 log_event(&format!("Scheduled {} screenshots for block starting {}", pending_shots.len(), block_start.format("%H:%M")));
                             }
                         }
+                    }
+                }
 
+                if let Some(settings) = &cached_settings {
+                    if settings.is_enabled {
                         if let Some(next_shot) = pending_shots.first() {
                             if now >= *next_shot {
                                 pending_shots.remove(0);
@@ -874,7 +1033,7 @@ pub fn run() {
     });
 
     let app_state = Arc::new(AppState {
-        supabase: supabase_client,
+        supabase: supabase_client.clone(),
         auth_token: tokio::sync::Mutex::new(None),
         user_id: tokio::sync::Mutex::new(None),
         member_id: std::sync::atomic::AtomicI64::new(0),
@@ -888,6 +1047,7 @@ pub fn run() {
         last_metric_sync: tokio::sync::Mutex::new(chrono::Utc::now()),
         is_idle_dialog_open: std::sync::atomic::AtomicBool::new(false),
         minimize_to_tray: std::sync::atomic::AtomicBool::new(true),
+        slot_seconds_sent: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     let counter = Arc::new(ActivityCounter::new());
@@ -913,6 +1073,8 @@ pub fn run() {
         .setup(move |app| {
             init_logger(&app.handle());
             app_state.minimize_to_tray.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Start background heartbeat INSIDE setup (inside Tokio runtime)
+            supabase_client.clone().start_heartbeat();
             let pm = PersistenceManager::new(&app.handle());
             if let Some(_ls) = pm.load_state() {
                 // Don't restore a global timer from just anything at startup anymore.

@@ -10,6 +10,7 @@ pub struct SupabaseClient {
     pub url: String,
     _anon_key: String,
     pub client: Client,
+    pub network_available: std::sync::atomic::AtomicBool,
 }
 
 impl SupabaseClient {
@@ -31,19 +32,29 @@ impl SupabaseClient {
             url,
             _anon_key: anon_key,
             client,
+            network_available: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
+    pub fn start_heartbeat(self: Arc<Self>) {
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                interval.tick().await;
+                let available = match tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    tokio::net::TcpStream::connect("8.8.8.8:53")
+                ).await {
+                    Ok(Ok(_)) => true,
+                    _ => false,
+                };
+                self.network_available.store(available, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
+
     pub fn is_network_available(&self) -> bool {
-        // Simple check for parity with C#'s network availability
-        // Try connecting to a reliable public IP (Google DNS)
-        use std::net::TcpStream;
-        use std::time::Duration;
-        
-        TcpStream::connect_timeout(
-            &"8.8.8.8:53".parse().unwrap(),
-            Duration::from_millis(1000)
-        ).is_ok()
+        self.network_available.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub async fn sign_in(&self, email: &str, password: &str) -> Result<serde_json::Value, String> {
@@ -370,11 +381,15 @@ impl SupabaseClient {
         clicks: i32,
     ) -> Result<Option<i64>, String> {
         let url = format!("{}/rest/v1/rpc/upsert_activity", self.url);
-        // Floor to hour for grouping
-        let dt = chrono::Utc::now()
-            .with_minute(0).unwrap()
-            .with_second(0).unwrap()
-            .with_nanosecond(0).unwrap();
+        let dt_utc = chrono::DateTime::parse_from_rfc3339(time_slot)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+            
+        let dt_local = dt_utc.with_timezone(&chrono::Local);
+        let date_str = dt_local.format("%Y-%m-%d").to_string();
+        let utc_slot = chrono::DateTime::parse_from_rfc3339(time_slot).map_err(|e| e.to_string())?.with_timezone(&chrono::Utc);
+        let hourly_slot = get_hourly_slot_string_utc(utc_slot);
+
         let body = serde_json::json!({
             "p_member_id": member_id,
             "p_project_id": project_id,
@@ -384,8 +399,8 @@ impl SupabaseClient {
             "p_mouse_seconds": mouse_sec,
             "p_keys_count": keys,
             "p_clicks_count": clicks,
-            "p_hourly_slot": get_hourly_slot_string_local(dt),
-            "p_date": dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
+            "p_hourly_slot": hourly_slot,
+            "p_date": date_str,
             "p_client_type": "desktop"
         });
 
@@ -440,7 +455,7 @@ impl SupabaseClient {
             "p_sessions_added": sessions,
             "p_date": dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
             "p_recorded_at": recorded_at,
-            "p_hourly_slot": get_hourly_slot_string_local(dt.with_timezone(&chrono::Utc))
+            "p_hourly_slot": get_hourly_slot_string_utc(dt.with_timezone(&chrono::Utc))
         });
 
         let response = self
@@ -481,7 +496,7 @@ impl SupabaseClient {
             "p_time_added": seconds,
             "p_date": dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
             "p_recorded_at": recorded_at,
-            "p_hourly_slot": get_hourly_slot_string_local(dt.with_timezone(&chrono::Utc))
+            "p_hourly_slot": get_hourly_slot_string_utc(dt.with_timezone(&chrono::Utc))
         });
 
         let response = self
@@ -789,6 +804,9 @@ pub struct AppState {
     pub last_metric_sync: Mutex<chrono::DateTime<chrono::Utc>>,
     pub is_idle_dialog_open: std::sync::atomic::AtomicBool,
     pub minimize_to_tray: std::sync::atomic::AtomicBool,
+    /// Tracks total seconds already sent per time_slot key.
+    /// This prevents duplicate counting when offline queue is replayed.
+    pub slot_seconds_sent: std::sync::Mutex<std::collections::HashMap<String, i32>>,
 }
 
 
@@ -797,8 +815,7 @@ pub fn get_ten_minute_slot_string_utc(now: chrono::DateTime<chrono::Utc>) -> Str
     now.with_minute(minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap().to_rfc3339()
 }
 
-pub fn get_hourly_slot_string_local(now_utc: chrono::DateTime<chrono::Utc>) -> String {
-    let local = now_utc.with_timezone(&chrono::Local);
-    let hour = local.hour();
+pub fn get_hourly_slot_string_utc(now_utc: chrono::DateTime<chrono::Utc>) -> String {
+    let hour = now_utc.hour();
     format!("{:02}:00 - {:02}:00", hour, (hour + 1) % 24)
 }

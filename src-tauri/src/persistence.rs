@@ -92,6 +92,7 @@ impl PersistenceManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn add_screenshot(&self, shot: OfflineScreenshot) {
         let mut queue = self.load_queue();
         queue.screenshots.push(shot);

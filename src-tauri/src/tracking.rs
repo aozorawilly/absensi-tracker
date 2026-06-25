@@ -101,10 +101,7 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                     let clean_title = clean_window_title(&title);
                     
                     // If window is noise OR user is truly idle (> 15s), skip app increment
-                    if is_noise_window(&clean_title, &lower_app) || idle_secs > 15 {
-                        continue;
-                    }
-
+                    if !is_noise_window(&clean_title, &lower_app) && idle_secs <= 15 {
                         // Track App Usage
                         {
                             let mut usage = c1.app_usage.lock().unwrap();
@@ -127,46 +124,37 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                             }
                         }
 
-                        // --- URL Tracking (Windows Only for now via UIAutomation) ---
-                    let mut current_url = None;
-                    #[cfg(target_os = "windows")]
-                    {
-                        if lower_app.contains("chrome") || lower_app.contains("edge") || lower_app.contains("firefox") || lower_app.contains("brave") {
-                            current_url = get_browser_url(&lower_app, &title);
+                        // --- URL Tracking ---
+                        let mut current_url = None;
+                        #[cfg(target_os = "windows")]
+                        {
+                            if lower_app.contains("chrome") || lower_app.contains("edge") || lower_app.contains("firefox") || lower_app.contains("brave") {
+                                current_url = get_browser_url(&lower_app, &title);
+                            }
                         }
-                    }
-                    
-                    if let Some(url) = current_url.or_else(|| ext_state.current_url.lock().unwrap().as_ref().map(|u| u.url.clone())) {
-                        let (title_clean_final, domain, is_transient) = normalize_url(&clean_title, &url, &app_name);
-                                
-                                if !ext_state.current_url.lock().unwrap().is_some() {
-                                    log_event(&format!("URL Found SUCCESS (Final): {}", url));
-                                }
-                                if is_transient {
-                                    // If it's a "New Tab" etc, check if we have a last real URL
-                                    let last_guard = c1.last_real_url.lock().unwrap();
-                                    if let Some((last_url, last_title, last_domain)) = last_guard.as_ref() {
-                                        let mut url_usage = c1.url_usage.lock().unwrap();
-                                        let entry = url_usage.entry(last_url.clone()).or_insert((last_title.clone(), last_domain.clone(), 0));
-                                        entry.2 += 1;
-                                    } else {
-                                        // No last real URL, track as is
-                                        let mut url_usage = c1.url_usage.lock().unwrap();
-                                        let entry = url_usage.entry(url).or_insert((title_clean_final, domain, 0));
-                                        entry.2 += 1;
-                                    }
-                                } else {
-                                    // Real URL
-                                    {
-                                        let mut last_guard = c1.last_real_url.lock().unwrap();
-                                        *last_guard = Some((url.clone(), title_clean_final.clone(), domain.clone()));
-                                    }
+                        
+                        if let Some(url) = current_url.or_else(|| ext_state.current_url.lock().unwrap().as_ref().map(|u| u.url.clone())) {
+                            let (title_clean_final, domain, is_transient) = normalize_url(&clean_title, &url, &app_name);
+                            
+                            if is_transient {
+                                let last_guard = c1.last_real_url.lock().unwrap();
+                                if let Some((last_url, last_title, last_domain)) = last_guard.as_ref() {
                                     let mut url_usage = c1.url_usage.lock().unwrap();
-                                    let entry = url_usage.entry(url).or_insert((title_clean_final, domain, 0));
+                                    let entry = url_usage.entry(last_url.clone()).or_insert((last_title.clone(), last_domain.clone(), 0));
                                     entry.2 += 1;
                                 }
+                            } else {
+                                {
+                                    let mut last_guard = c1.last_real_url.lock().unwrap();
+                                    *last_guard = Some((url.clone(), title_clean_final.clone(), domain.clone()));
+                                }
+                                let mut url_usage = c1.url_usage.lock().unwrap();
+                                let entry = url_usage.entry(url).or_insert((title_clean_final, domain, 0));
+                                entry.2 += 1;
                             }
+                        }
                     }
+                }
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
@@ -176,6 +164,8 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
     let c2 = counter.clone();
     std::thread::spawn(move || {
         let device_state = DeviceState::new();
+        let mut last_kb_tick = chrono::Local::now();
+        let mut last_mouse_tick = chrono::Local::now();
         let mut last_combined_tick = chrono::Local::now();
         loop {
             if c2.is_tracking.load(Ordering::SeqCst) {
@@ -185,16 +175,29 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                 let mut has_input_this_tick = false;
 
                 if !keys.is_empty() {
+                    // Update key count (absolute)
                     c2.keys_count.fetch_add(keys.len() as i32, Ordering::SeqCst);
                     c2.idle_seconds.store(0, Ordering::SeqCst);
-                    c2.kb_active_seconds.fetch_add(1, Ordering::SeqCst);
+                    
+                    // Increment kb_active_seconds only once per second
+                    let now = chrono::Local::now();
+                    if (now - last_kb_tick).num_seconds() >= 1 {
+                        c2.kb_active_seconds.fetch_add(1, Ordering::SeqCst);
+                        last_kb_tick = now;
+                    }
                     has_input_this_tick = true;
                 }
 
                 if mouse.button_pressed.iter().any(|&b| b) {
                     c2.clicks_count.fetch_add(1, Ordering::SeqCst);
                     c2.idle_seconds.store(0, Ordering::SeqCst);
-                    c2.mouse_active_seconds.fetch_add(1, Ordering::SeqCst);
+                    
+                    // Increment mouse_active_seconds only once per second
+                    let now = chrono::Local::now();
+                    if (now - last_mouse_tick).num_seconds() >= 1 {
+                        c2.mouse_active_seconds.fetch_add(1, Ordering::SeqCst);
+                        last_mouse_tick = now;
+                    }
                     has_input_this_tick = true;
                 }
 
@@ -206,7 +209,8 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // Poll much faster (20Hz) to not miss keyboard/mouse events
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     });
 }
