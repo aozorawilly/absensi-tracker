@@ -64,23 +64,15 @@ build:linux:
 build:arch:
   stage: build
   tags:
-    - nodejs # Menggunakan runner shell UBIG yang sama
+    - nodejs
   before_script:
-    # Mengamankan perkakas zstd di Ubuntu Server milik Runner untuk pembungkusan manual
     - echo "=== Memastikan Tools Kompresi ZSTD Siap ==="
     - if ! command -v zstd &> /dev/null; then sudo apt-get update && sudo apt-get install -y zstd; fi
   script:
     - echo "=== Memulai Pembungkusan Paket Manual untuk Arch Linux ==="
-    
-    # 1. Buat struktur folder internal standar Arch Linux
     - mkdir -p pkg_structure/usr/bin
-    
-    # 2. Salin biner mentah hasil compile build:linux ke folder bin Arch
-    # NOTE: Jika nama biner asli di src-tauri/Cargo.toml bukan 'tauri-app', ganti teks di bawah ini
     - cp src-tauri/target/release/tauri-app pkg_structure/usr/bin/absensi-tracker || cp src-tauri/target/release/app-desktop pkg_structure/usr/bin/absensi-tracker
     - chmod +x pkg_structure/usr/bin/absensi-tracker
-    
-    # 3. Buat file metadata .PKGINFO tiruan agar Pacman Arch mengenali aplikasinya
     - |
       cat << EOF > pkg_structure/.PKGINFO
       pkgname = absensi-tracker
@@ -96,17 +88,75 @@ build:arch:
       depend = webkit2gtk
       depend = libappindicator-gtk3
       EOF
-
-    # 4. Bungkus menjadi format paket resmi Arch Linux (.pkg.tar.zst)
     - cd pkg_structure
     - tar -I 'zstd -c -T0 --ultra -20' -cf ../absensi-tracker-0.1.0-1-x86_64.pkg.tar.zst .PKGINFO usr/
     - cd ..
     - echo "=== Paket Arch (.pkg.tar.zst) Berhasil Dirakit! ==="
-    
   artifacts:
     name: "absensi-tracker-arch-$CI_COMMIT_REF_NAME"
     paths:
       - ./*.pkg.tar.zst
+    expire_in: 1 month
+  only:
+    - main
+    - dev
+    - tags
+
+# ===========================================================================
+# TAMBAHAN: JOB UNTUK FEDORA (MENGHASILKAN NATIVE .RPM DI RUNNER UBUNTU)
+# ===========================================================================
+build:fedora:
+  stage: build
+  tags:
+    - nodejs # Menggunakan runner shell UBIG yang sama
+  before_script:
+    - echo "=== Memasang Alat Perakit Paket RPM ==="
+    # Kita install rpm dan rpmbuild versi debian untuk membuat arsitektur RPM
+    - sudo apt-get update && sudo apt-get install -y rpm binutils
+  script:
+    - echo "=== Memulai Pembungkusan Paket Manual untuk Fedora (.rpm) ==="
+    
+    # 1. Siapkan folder workspace standar rpmbuild
+    - mkdir -p rpmbuild/BUILD rpmbuild/RPMS rpmbuild/SOURCES rpmbuild/SPECS rpmbuild/SRPMS
+    - mkdir -p rpmbuild/BUILDROOT/absensi-tracker-0.1.0-1.x86_64/usr/bin
+    
+    # 2. Salin biner mentah hasil build ke dalam folder buildroot Fedora
+    - cp src-tauri/target/release/tauri-app rpmbuild/BUILDROOT/absensi-tracker-0.1.0-1.x86_64/usr/bin/absensi-tracker || cp src-tauri/target/release/app-desktop rpmbuild/BUILDROOT/absensi-tracker-0.1.0-1.x86_64/usr/bin/absensi-tracker
+    - chmod +x rpmbuild/BUILDROOT/absensi-tracker-0.1.0-1.x86_64/usr/bin/absensi-tracker
+    
+    # 3. Buat file cetak biru .spec sebagai instruksi pembuatan RPM
+    - |
+      cat << EOF > rpmbuild/SPECS/absensi-tracker.spec
+      Name:           absensi-tracker
+      Version:        0.1.0
+      Release:        1%{?dist}
+      Summary:        Aplikasi Absensi Tracker UBIG dengan Fitur Cerdas
+      License:        MIT
+      URL:            https://gitlab.ubig.id
+      Requires:       gtk3, webkit2gtk4.0, libappindicator-gtk3
+      
+      %description
+      Aplikasi Desktop Tracker Absensi dan Produktivitas Kerja untuk Internal UBIG.
+      
+      %files
+      /usr/bin/absensi-tracker
+      
+      %changelog
+      * $(date "+%a %b %d %Y") UBIG CI-CD <admin@ubig.id> - 0.1.0-1
+      - Initial manual packaging release for Fedora
+      EOF
+
+    # 4. Jalankan perintah kompilasi paket RPM tanpa perlu re-compile binary-nya
+    - rpmbuild --define "_topdir $CI_PROJECT_DIR/rpmbuild" -bb rpmbuild/SPECS/absensi-tracker.spec
+    
+    # 5. Pindahkan hasil jadi RPM ke root folder biar gampang diambil artifact
+    - cp rpmbuild/RPMS/x86_64/*.rpm ./
+    - echo "=== Paket Fedora (.rpm) Berhasil Dirakit! ==="
+    
+  artifacts:
+    name: "absensi-tracker-fedora-$CI_COMMIT_REF_NAME"
+    paths:
+      - ./*.rpm
     expire_in: 1 month
   only:
     - main
@@ -120,7 +170,7 @@ build:arch:
 # build:windows:
 #   stage: build
 #   tags:
-#     - windows # <--- Tag target ke komputer Windows kantor
+#     - windows
 #   script:
 #     - npm install
 #     - npm run tauri build
