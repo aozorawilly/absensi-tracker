@@ -85,9 +85,10 @@ export function Sidebar({
                 </div>
 
                 {/* Org Selection */}
-                <div className="sidebar-section">
+                <div className={`sidebar-section ${isTracking ? 'disabled' : ''}`}>
                     <label>ORGANIZATION</label>
                     <select
+                        disabled={isTracking}
                         value={selectedOrgId || ""}
                         onChange={(e) => onOrgChange(Number(e.target.value))}
                     >
@@ -99,7 +100,7 @@ export function Sidebar({
                 </div>
 
                 {/* Project Selection */}
-                <div className="sidebar-section projects-section">
+                <div className={`sidebar-section projects-section ${isTracking ? 'disabled' : ''}`}>
                     <label>PROJECTS</label>
                     <div className="search-container">
                         <input
@@ -122,16 +123,23 @@ export function Sidebar({
                             return (
                                 <div
                                     key={project.id}
-                                    className={`project-item ${selectedProjectId === project.id ? 'active' : ''}`}
-                                    onClick={() => onProjectChange(project.id)}
+                                    className={`project-item ${selectedProjectId === project.id ? 'active' : ''} ${isTracking && selectedProjectId !== project.id ? 'locked' : ''}`}
+                                    onClick={() => {
+                                        if (isTracking) return;
+                                        onProjectChange(project.id);
+                                    }}
                                 >
                                     <div className="project-item-left">
                                         <button
                                             className={`inline-play-btn ${isTracking && selectedProjectId === project.id ? 'active' : ''}`}
                                             onClick={(e) => {
                                                 e.stopPropagation();
-                                                onProjectChange(project.id);
-                                                if (!isTracking) onToggleTracking();
+                                                if (isTracking && selectedProjectId === project.id) {
+                                                    onToggleTracking();
+                                                } else if (!isTracking) {
+                                                    onProjectChange(project.id);
+                                                    onToggleTracking();
+                                                }
                                             }}
                                         >
                                             {isTracking && selectedProjectId === project.id ? (

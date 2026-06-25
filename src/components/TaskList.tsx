@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 
 interface Task {
     id: number;
@@ -44,6 +44,7 @@ export function TaskList({
     const [isResizingCol, setIsResizingCol] = useState(false);
     const [sortBy, setSortBy] = useState<'name' | 'created_at'>('created_at');
     const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+    const menuRef = useRef<HTMLDivElement>(null);
 
     const toggleSort = (col: 'name' | 'created_at') => {
         if (sortBy === col) {
@@ -162,23 +163,6 @@ export function TaskList({
         }
     };
 
-    const handleResetCache = async () => {
-        try {
-            const { ask, message } = await import("@tauri-apps/plugin-dialog");
-            const confirmed = await ask(
-                "Apakah Anda yakin ingin mereset cache timer? Ini akan mengembalikan angka timer hari ini ke 0 jika terjadi kesalahan sinkronisasi.",
-                { title: "Reset Timer Cache", kind: "warning" }
-            );
-            if (confirmed) {
-                const { invoke } = await import("@tauri-apps/api/core");
-                await invoke("clear_local_cache");
-                await message("Cache berhasil dibersihkan. Timer telah direset ke 0.", { title: "Berhasil" });
-            }
-        } catch (error) {
-            console.error("Failed to reset cache:", error);
-        }
-    };
-
     const handleColMouseDown = (e: React.MouseEvent) => {
         setIsResizingCol(true);
         e.preventDefault();
@@ -207,16 +191,31 @@ export function TaskList({
         };
     }, [isResizingCol]);
 
+    useEffect(() => {
+        const handleClickOutside = (event: MouseEvent) => {
+            if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+                setShowMenu(false);
+            }
+        };
+        if (showMenu) {
+            document.addEventListener("mousedown", handleClickOutside);
+        }
+        return () => {
+            document.removeEventListener("mousedown", handleClickOutside);
+        };
+    }, [showMenu]);
+
     const formatDate = (dateStr?: string) => {
         if (!dateStr) return "-";
         try {
             const d = new Date(dateStr);
             const day = d.getDate().toString().padStart(2, '0');
-            const month = (d.getMonth() + 1).toString().padStart(2, '0');
+            const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            const monthName = months[d.getMonth()];
             const year = d.getFullYear();
             const hours = d.getHours().toString().padStart(2, '0');
             const minutes = d.getMinutes().toString().padStart(2, '0');
-            return `${day}/${month}/${year} (${hours}:${minutes})`;
+            return `${day} ${monthName} ${year} (${hours}:${minutes})`;
         } catch (e) {
             return dateStr;
         }
@@ -246,7 +245,7 @@ export function TaskList({
                             </svg>
                         </div>
                     </div>
-                    <div className="action-menu-container">
+                    <div className="action-menu-container" ref={menuRef}>
                         <button className="more-btn" onClick={() => setShowMenu(!showMenu)}>⋮</button>
                         {showMenu && (
                             <div className="action-dropdown" onClick={() => setShowMenu(false)}>
@@ -280,7 +279,6 @@ export function TaskList({
                                 <div className="menu-divider" />
                                 <div className="menu-item" onClick={() => { onPreferences(); setShowMenu(false); }}>Preferences...</div>
                                 <div className="menu-item" onClick={() => { handleCheckUpdate(); setShowMenu(false); }}>Check for Updates</div>
-                                <div className="menu-item" onClick={() => { handleResetCache(); setShowMenu(false); }}>Reset Tracker Cache</div>
                                 <div className="menu-divider" />
                                 <div className="menu-item danger" onClick={() => { onQuit(); setShowMenu(false); }}>Quit App</div>
                             </div>
@@ -391,12 +389,12 @@ export function TaskList({
                 <div className="modal-overlay" onClick={() => setShowCreateModal(false)}>
                     <div className="modal-content-small" onClick={(e) => e.stopPropagation()}>
                         <div className="modal-header">
-                            <h3>Add to-do to project {projectName}</h3>
+                            <h3>Add Task to project {projectName}</h3>
                             <button className="close-x" onClick={() => setShowCreateModal(false)}>&times;</button>
                         </div>
                         <div className="modal-body">
                             <div className="modal-form-group">
-                                <label>To-do:</label>
+                                <label>Task Name:</label>
                                 <input
                                     autoFocus
                                     type="text"

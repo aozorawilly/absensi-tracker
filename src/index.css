@@ -160,6 +160,26 @@ body {
     outline: none;
 }
 
+.sidebar-section select:disabled {
+    opacity: 0.6;
+    background: transparent;
+    cursor: not-allowed;
+}
+
+.sidebar-section.disabled label {
+    color: var(--text-light);
+    opacity: 0.5;
+}
+
+.project-item.locked {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.project-item.locked:hover {
+    background-color: transparent !important;
+}
+
 /* UNIVERSAL SEARCH BOX (USED IN SIDEBAR AND TASKS HEADER) */
 .search-container {
     position: relative;

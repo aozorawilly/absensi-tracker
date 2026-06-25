@@ -26,17 +26,34 @@ async fn login(
     let result = state.supabase.sign_in(&email, &password).await?;
 
     if let Some(token) = result.get("access_token").and_then(|t| t.as_str()) {
-        if let Some(user_id) = result["user"]["id"].as_str() {
-            // FIX: Lock dilepas secepatnya setelah blok scope ini selesai
-            {
-                let mut user_id_lock = state.user_id.lock().await;
-                *user_id_lock = Some(user_id.to_string());
-            }
+        let user_id = result["user"]["id"].as_str().unwrap_or("");
+        let metadata = result["user"]["user_metadata"].as_object();
+        let nickname = metadata.and_then(|m| m.get("full_name").or(m.get("display_name")))
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| email.split('@').next().unwrap_or("User"));
+
+        {
+            let mut user_id_lock = state.user_id.lock().await;
+            *user_id_lock = Some(user_id.to_string());
         }
         {
             let mut auth_token = state.auth_token.lock().await;
             *auth_token = Some(token.to_string());
         }
+
+        // Save to persistence
+        {
+            let mut p_lock = state.persistence.lock().await;
+            if let Some(pm) = p_lock.as_ref() {
+                let mut ls = pm.load_state().unwrap_or_default();
+                ls.auth_token = Some(token.to_string());
+                ls.last_user_id = Some(user_id.to_string());
+                ls.user_email = Some(email.clone());
+                ls.user_nickname = Some(nickname.to_string());
+                pm.save_state(&ls);
+            }
+        }
+
         state.member_id.store(0, std::sync::atomic::Ordering::SeqCst);
         state.organization_id.store(0, std::sync::atomic::Ordering::SeqCst);
         state.project_id.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -45,6 +62,38 @@ async fn login(
     }
 
     Ok(result)
+}
+
+#[tauri::command]
+async fn get_session(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    let mut p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        if let Some(ls) = pm.load_state() {
+            if let Some(token) = ls.auth_token {
+                // Initialize session in memory
+                {
+                    let mut auth_token = state.auth_token.lock().await;
+                    *auth_token = Some(token.clone());
+                }
+                if let Some(uid) = ls.last_user_id {
+                    let mut user_id_lock = state.user_id.lock().await;
+                    *user_id_lock = Some(uid);
+                }
+                
+                return Ok(serde_json::json!({
+                    "authenticated": true,
+                    "user": {
+                        "email": ls.user_email.unwrap_or_default(),
+                        "user_metadata": {
+                            "full_name": ls.user_nickname.clone().unwrap_or_default()
+                        }
+                    },
+                    "nickname": ls.user_nickname.unwrap_or_default()
+                }));
+            }
+        }
+    }
+    Ok(serde_json::json!({ "authenticated": false }))
 }
 
 #[tauri::command]
@@ -441,13 +490,24 @@ fn set_minimize_to_tray(enable: bool, state: State<'_, Arc<AppState>>) {
 
 #[tauri::command]
 async fn logout(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.is_tracking.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut p_lock = state.persistence.lock().await;
+        if let Some(pm) = p_lock.as_ref() {
+            let mut ls = pm.load_state().unwrap_or_default();
+            ls.auth_token = None;
+            ls.last_user_id = None;
+            ls.user_email = None;
+            ls.user_nickname = None;
+            pm.save_state(&ls);
+        }
+    }
     {
         let mut auth = state.auth_token.lock().await;
         let mut user = state.user_id.lock().await;
         *auth = None;
         *user = None;
     }
-    state.is_tracking.store(false, std::sync::atomic::Ordering::SeqCst);
     state.member_id.store(0, std::sync::atomic::Ordering::SeqCst);
     state.organization_id.store(0, std::sync::atomic::Ordering::SeqCst);
     state.project_id.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -1194,6 +1254,7 @@ pub fn run() {
             get_timer_seconds,
             handle_idle_result,
             logout,
+            get_session,
             quit_app,
             set_minimize_to_tray,
             get_org_seconds,

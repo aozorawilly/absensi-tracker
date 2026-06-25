@@ -8,6 +8,9 @@ use crate::models::{ActivityRecord, AppUsageLog, UrlUsageLog, ScreenshotRecord};
 pub struct LocalState {
     pub last_update_date: String, // YYYY-MM-DD
     pub last_user_id: Option<String>,
+    pub auth_token: Option<String>,
+    pub user_email: Option<String>,
+    pub user_nickname: Option<String>,
     #[serde(default)]
     pub org_seconds: std::collections::HashMap<i64, i32>,
 }

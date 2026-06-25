@@ -36,18 +36,50 @@ function App() {
   const orgSwitchSeqRef = useRef(0);
 
   useEffect(() => {
-    if (!isResizingSidebar) return;
-    const handleMouseMove = (e: MouseEvent) => {
-      setSidebarWidth(Math.max(200, Math.min(480, e.clientX)));
-    };
-    const handleMouseUp = () => setIsResizingSidebar(false);
-    window.addEventListener("mousemove", handleMouseMove);
-    window.addEventListener("mouseup", handleMouseUp);
-    return () => {
-      window.removeEventListener("mousemove", handleMouseMove);
-      window.removeEventListener("mouseup", handleMouseUp);
-    };
+    // 1. Sidebar resizing logic
+    if (isResizingSidebar) {
+      const handleMouseMove = (e: MouseEvent) => {
+        setSidebarWidth(Math.max(200, Math.min(480, e.clientX)));
+      };
+      const handleMouseUp = () => setIsResizingSidebar(false);
+      window.addEventListener("mousemove", handleMouseMove);
+      window.addEventListener("mouseup", handleMouseUp);
+      return () => {
+        window.removeEventListener("mousemove", handleMouseMove);
+        window.removeEventListener("mouseup", handleMouseUp);
+      };
+    }
   }, [isResizingSidebar]);
+
+  useEffect(() => {
+    // 2. Prevent Ctrl+R and F5 reloads
+    const handleKeydown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey && e.key === 'r') || (e.ctrlKey && e.key === 'R') || e.key === 'F5') {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", handleKeydown);
+
+    // 3. Auto-login on mount
+    const checkSession = async () => {
+      try {
+        const session: any = await invoke("get_session");
+        if (session && session.authenticated) {
+          const metadata = session.user?.user_metadata || {};
+          setEmail(session.user.email);
+          setUserNickname(session.nickname || metadata.full_name || metadata.display_name || session.user.email.split('@')[0]);
+          setIsAuthenticated(true);
+        }
+      } catch (err) {
+        console.error("Auto-login failed:", err);
+      }
+    };
+    checkSession();
+
+    return () => {
+      window.removeEventListener("keydown", handleKeydown);
+    };
+  }, []);
 
   const resetSessionState = () => {
     setIsAuthenticated(false);
@@ -156,8 +188,8 @@ function App() {
       console.error("Failed to fetch tasks:", err);
     }
   };
-
   const handleOrgChange = async (orgId: number, targetProjectId?: number) => {
+    if (isTracking) return;
     const switchSeq = orgSwitchSeqRef.current + 1;
     orgSwitchSeqRef.current = switchSeq;
 
@@ -168,11 +200,6 @@ function App() {
     setProjects([]);
     setTasks([]);
     setSecondsElapsed(0); // Reset timer display immediately
-
-    if (isTracking) {
-      setIsTracking(false);
-      invoke("toggle_tracking", { enable: false }).catch(() => { });
-    }
 
     try {
       await invoke("write_log", { message: `Switching to org ${orgId} (Instant Mode)...` });
@@ -220,8 +247,8 @@ function App() {
   };
 
 
-
   const handleProjectChange = (id: number) => {
+    if (isTracking) return;
     setSelectedProjectId(id);
     fetchTasks(id);
 
