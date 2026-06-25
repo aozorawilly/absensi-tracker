@@ -22,7 +22,6 @@ build:linux:
       if command -v docker &> /dev/null; then
         echo "Docker ditemukan!"
         docker --version
-        # Menggunakan || true agar jika user runner tidak punya akses root/docker group, pipeline tidak langsung fail
         docker info || echo "Docker Service ada, tapi user runner tidak memiliki izin akses (bukan group docker)."
       else
         echo "Docker TIDAK ditemukan di server ini (Murni Shell)."
@@ -46,7 +45,7 @@ build:linux:
     - rustup target add x86_64-unknown-linux-gnu
 
   script:
-    # Jalankan install dependensi frontend & jalankan build Tauri
+    # Jalankan install dependensi frontend & jalankan build Tauri (.deb & .AppImage)
     - npm install
     - npm run tauri build
   
@@ -56,6 +55,58 @@ build:linux:
       # Jalur file output installer Linux bundle Tauri
       - src-tauri/target/release/bundle/appimage/*.AppImage
       - src-tauri/target/release/bundle/deb/*.deb
+    expire_in: 1 month
+  only:
+    - main
+    - dev
+    - tags
+
+build:arch:
+  stage: build
+  tags:
+    - nodejs # Menggunakan runner shell UBIG yang sama
+  before_script:
+    # Mengamankan perkakas zstd di Ubuntu Server milik Runner untuk pembungkusan manual
+    - echo "=== Memastikan Tools Kompresi ZSTD Siap ==="
+    - if ! command -v zstd &> /dev/null; then sudo apt-get update && sudo apt-get install -y zstd; fi
+  script:
+    - echo "=== Memulai Pembungkusan Paket Manual untuk Arch Linux ==="
+    
+    # 1. Buat struktur folder internal standar Arch Linux
+    - mkdir -p pkg_structure/usr/bin
+    
+    # 2. Salin biner mentah hasil compile build:linux ke folder bin Arch
+    # NOTE: Jika nama biner asli di src-tauri/Cargo.toml bukan 'tauri-app', ganti teks di bawah ini
+    - cp src-tauri/target/release/tauri-app pkg_structure/usr/bin/absensi-tracker || cp src-tauri/target/release/app-desktop pkg_structure/usr/bin/absensi-tracker
+    - chmod +x pkg_structure/usr/bin/absensi-tracker
+    
+    # 3. Buat file metadata .PKGINFO tiruan agar Pacman Arch mengenali aplikasinya
+    - |
+      cat << EOF > pkg_structure/.PKGINFO
+      pkgname = absensi-tracker
+      pkgver = 0.1.0
+      pkgrel = 1
+      pkgdesc = Aplikasi Absensi Tracker UBIG dengan Fitur Cerdas
+      url = https://gitlab.ubig.id
+      builddate = $(date +%s)
+      packager = UBIG CI-CD <admin@ubig.id>
+      size = $(du -sb pkg_structure/usr/bin/absensi-tracker | awk '{print $1}')
+      arch = x86_64
+      depend = gtk3
+      depend = webkit2gtk
+      depend = libappindicator-gtk3
+      EOF
+
+    # 4. Bungkus menjadi format paket resmi Arch Linux (.pkg.tar.zst)
+    - cd pkg_structure
+    - tar -I 'zstd -c -T0 --ultra -20' -cf ../absensi-tracker-0.1.0-1-x86_64.pkg.tar.zst .PKGINFO usr/
+    - cd ..
+    - echo "=== Paket Arch (.pkg.tar.zst) Berhasil Dirakit! ==="
+    
+  artifacts:
+    name: "absensi-tracker-arch-$CI_COMMIT_REF_NAME"
+    paths:
+      - ./*.pkg.tar.zst
     expire_in: 1 month
   only:
     - main
