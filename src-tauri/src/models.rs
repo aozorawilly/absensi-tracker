@@ -126,4 +126,8 @@ pub struct ScreenshotRecord {
     pub thumb_url: String,
     /// Monitor number (1-based)
     pub screen_number: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_window: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_process: Option<String>,
 }

@@ -1,6 +1,7 @@
 mod logging;
 mod models;
 mod screenshot;
+mod security_checker;
 mod server;
 mod supabase;
 mod tracking;
@@ -16,6 +17,20 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use chrono::Timelike;
 use tauri::{State, Manager};
+
+// =========================================================================
+// DEPENDENSI BARU UNTUK PROXY AMAN CLOUDFLARE SATPAM (HMAC VERIFICATION)
+// =========================================================================
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::time::{SystemTime, UNIX_EPOCH};
+use reqwest::header::{HeaderMap, HeaderValue};
+
+type HmacSha256 = Hmac<Sha256>;
+
+// Pastikan string rahasia ini sama persis dengan TRACKER_HMAC_SECRET di Cloudflare Worker-mu!
+const SHARED_SECRET: &[u8] = b"vhbKJTDRYUIbjvcjuJuuURsKWMPOdwuqnBD";
+// =========================================================================
 
 #[tauri::command]
 async fn login(
@@ -198,10 +213,63 @@ async fn get_local_org_seconds(state: &Arc<AppState>, user_id: &str, org_id: i64
     std::cmp::max(cached_seconds, current_seconds)
 }
 
+// =========================================================================
+// FUNGSI INTERNAL: UPLOAD SCREENSHOT DENGAN ENKRIPSI TAMENG HMAC
+// =========================================================================
+pub async fn upload_screenshot_to_proxy_internal(image_bytes: Vec<u8>, _member_id: String) -> Result<String, String> {
+    let proxy_url = "https://ubig-tracker-satpam.asyrorikuba.workers.dev/rest/v1/screenshots";
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("Time went backwards")
+        .as_secs()
+        .to_string();
+
+    let mut mac = HmacSha256::new_from_slice(SHARED_SECRET).expect("HMAC key error");
+    mac.update(&image_bytes);         
+    mac.update(timestamp.as_bytes()); 
+    
+    let result = mac.finalize();
+    let signature_hex = hex::encode(result.into_bytes());
+
+    let mut headers = HeaderMap::new();
+    headers.insert("X-UBIG-Signature", HeaderValue::from_str(&signature_hex).unwrap());
+    headers.insert("X-UBIG-Timestamp", HeaderValue::from_str(&timestamp).unwrap());
+    headers.insert("Content-Type", HeaderValue::from_static("image/png"));
+
+    let client = reqwest::Client::new();
+    let response = client.post(proxy_url)
+        .headers(headers)
+        .body(image_bytes)
+        .send()
+        .await
+        .map_err(|e| format!("Gagal menghubungi proxy: {}", e))?;
+
+    if response.status().is_success() {
+        let body = response.text().await.unwrap_or_default();
+        // Presumsi: Proxy mengembalikan public_url jika sukses
+        if body.starts_with("http") {
+            Ok(body)
+        } else {
+            Ok("Success".to_string())
+        }
+    } else {
+        Err(format!("Ditolak proxy dengan status: {}", response.status()))
+    }
+}
+
+#[tauri::command]
+pub async fn upload_screenshot_to_proxy(image_bytes: Vec<u8>, member_id: String) -> Result<String, String> {
+    upload_screenshot_to_proxy_internal(image_bytes, member_id).await
+}
+
 #[tauri::command]
 async fn take_screenshot(blur_factor: Option<u32>) -> Result<Vec<Vec<u8>>, String> {
-    crate::screenshot::capture_screen(blur_factor).ok_or_else(|| "Failed to capture screen".to_string())
+    let window_title = active_win_pos_rs::get_active_window().ok().map(|w| w.title);
+    // Use capture_and_process instead of raw capture_screen to get integrity checks too
+    crate::screenshot::capture_and_process(blur_factor.is_some(), window_title.as_deref())
 }
+// =========================================================================
 
 #[tauri::command]
 async fn get_organizations(state: State<'_, Arc<AppState>>) -> Result<Vec<Organization>, String> {
@@ -233,7 +301,6 @@ async fn get_org_seconds(
     member_id: Option<i64>,
     state: State<'_, Arc<AppState>>
 ) -> Result<i32, String> {
-    // FIX: Ambil value token & user_id dalam scope super pendek
     let credentials = {
         let token_guard = state.auth_token.lock().await;
         let user_id_guard = state.user_id.lock().await;
@@ -265,12 +332,8 @@ async fn get_project_seconds(
 
     let (token, _user_id) = credentials.ok_or("Not authenticated")?;
     let member_id = member_id.unwrap_or_else(|| state.member_id.load(Ordering::SeqCst));
-    let _org_id = state.organization_id.load(Ordering::SeqCst);
     
-    // Remote stats
     let remote_seconds = state.supabase.get_project_stats(&token, member_id, project_id).await.unwrap_or(0);
-    
-    // Local fallback - not yet implemented for projects, use 0
     let local_seconds = 0;
     
     Ok(std::cmp::max(remote_seconds, local_seconds))
@@ -442,7 +505,6 @@ async fn set_active_org(
         p_opt
     );
 
-    // FIX: Token dan User ID disalin cepat, Lock langsung hancur di sini
     let token = {
         let guard = state.auth_token.lock().await;
         guard.clone().ok_or("Not authenticated")?
@@ -494,11 +556,9 @@ async fn logout(
     counter: State<'_, Arc<ActivityCounter>>,
     handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    // 1. Immediately Stop Tracking
     state.is_tracking.store(false, std::sync::atomic::Ordering::SeqCst);
     counter.is_tracking.store(false, std::sync::atomic::Ordering::SeqCst);
 
-    // 2. Perform Final Sync before wiping session so progress is saved
     let member_id = state.member_id.load(std::sync::atomic::Ordering::SeqCst);
     let project_id = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
     let p_opt = if project_id != 0 { Some(project_id) } else { None };
@@ -513,7 +573,6 @@ async fn logout(
         ).await;
     }
 
-    // 3. Clear persistent and memory state
     {
         let mut p_lock = state.persistence.lock().await;
         if let Some(pm) = p_lock.as_ref() {
@@ -585,7 +644,6 @@ async fn flush_offline_queue(state: Arc<AppState>, token: String) {
 
         let mut changed = false;
 
-        // 1. Process Activities
         if !queue.activities.is_empty() {
             let mut successful_indices = Vec::new();
             for (i, act) in queue.activities.iter().enumerate() {
@@ -595,7 +653,6 @@ async fn flush_offline_queue(state: Arc<AppState>, token: String) {
                 ).await {
                     successful_indices.push(i);
                 } else {
-                    // Stop on first error for this category to preserve order if needed
                     break;
                 }
             }
@@ -607,7 +664,6 @@ async fn flush_offline_queue(state: Arc<AppState>, token: String) {
             }
         }
 
-        // 2. Process Usage Batches
         if !queue.usage_batches.is_empty() {
             let mut successful_indices = Vec::new();
             let member_id = state.member_id.load(std::sync::atomic::Ordering::SeqCst);
@@ -642,7 +698,6 @@ async fn flush_offline_queue(state: Arc<AppState>, token: String) {
             }
         }
 
-        // 3. Process Screenshots
         if !queue.screenshots.is_empty() {
             let mut successful_indices = Vec::new();
             for (i, shot) in queue.screenshots.iter().enumerate() {
@@ -694,7 +749,6 @@ async fn start_sync_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>, ha
                 if ls.last_update_date != today {
                     log_event(&format!("Midnight detected ({} -> {}). Resetting timer.", ls.last_update_date, today));
                     state.timer_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
-                    // Reset slot tracking so next day starts fresh
                     state.slot_seconds_sent.lock().unwrap().clear();
                     save_local_timer_state(&state).await;
                 }
@@ -723,26 +777,21 @@ async fn sync_internal(
 
     let raw_delta = counter.tracked_seconds_since_sync.swap(0, Ordering::SeqCst);
     
-    // IDEMPOTENCY: Compute net-new seconds for this specific time slot.
-    // If this slot was already partially sent (e.g. after a retry), only send the new increment.
     let net_delta = {
         let mut map = state.slot_seconds_sent.lock().unwrap();
         let already_sent = *map.get(&ten_min_slot).unwrap_or(&0);
         let new_total = already_sent + raw_delta;
-        // Cap at 600 seconds (max possible in a 10-minute slot)
         let capped_total = new_total.min(600);
         let net_new = capped_total - already_sent;
         map.insert(ten_min_slot.clone(), capped_total);
-        net_new.max(0) // never send negative
+        net_new.max(0) 
     };
 
-    // Update global daily timer by raw_delta (local counter is always accurate)
     state.timer_seconds.fetch_add(raw_delta, std::sync::atomic::Ordering::SeqCst);
     let delta = net_delta;
     
     log_event(&format!("Sync Slot: {} | Delta: {}s | Raw: {}s | NewTotal: {}s", ten_min_slot, delta, raw_delta, net_delta));
     
-    // Safety: ensure we updated last_sync timestamp even if delta is from counter
     {
         let mut last_sync = state.last_metric_sync.lock().await;
         *last_sync = now_utc;
@@ -795,11 +844,6 @@ async fn sync_internal(
     let mouse_secs = counter.mouse_active_seconds.swap(0, std::sync::atomic::Ordering::SeqCst);
     let unified_active_secs = counter.combined_active_seconds.swap(0, std::sync::atomic::Ordering::SeqCst);
 
-    // We NO LONGER fetch_add(delta) locally here.
-    // Instead, we trust the server to do the addition, 
-    // and we fetch the new total in perform_sync_with_context 
-    // to snap our local timer_seconds to the server's truth.
-
     save_local_timer_state(state).await;
 
     if state.supabase.is_network_available() {
@@ -815,7 +859,6 @@ async fn sync_internal(
             (0, 0)
         };
         
-        // 1. Sync Activity
         if delta > 0 || keys > 0 || clicks > 0 {
             if let Err(e) = state.supabase.upsert_activity_rpc(token, member_id, p_opt, &ten_min_slot, delta, send_kb, send_mouse, keys, clicks).await {
                 log_event(&format!("Activity sync failed, will save offline: {}", e));
@@ -823,7 +866,6 @@ async fn sync_internal(
             }
         }
         
-        // 2. Sync App Usage
         let mut failed_apps = Vec::new();
         for app in app_records.clone() {
             if let Err(e) = state.supabase.upsert_app_usage_rpc(token, member_id, p_opt, &app.app_name, app.time_spent_seconds, app.sessions_added, &iso_recorded).await {
@@ -833,7 +875,6 @@ async fn sync_internal(
             }
         }
         
-        // 3. Sync URL Usage
         let mut failed_urls = Vec::new();
         for url in url_records.clone() {
             if let Err(e) = state.supabase.upsert_url_usage_rpc(token, member_id, p_opt, &url.domain, &url.title, &url.url, url.time_spent_seconds, &iso_recorded).await {
@@ -844,20 +885,17 @@ async fn sync_internal(
         }
         
         if !any_error {
-            // Success! We can even flush the queue here if we want, but it's handled in perform_sync
             return;
         }
         
-        // If there were any errors, we save the FAILED parts back to offline queue
         if let Some(pm) = state.persistence.lock().await.as_ref() {
             if any_error {
-                // If activity failed, add it back
                 pm.add_activity(ActivityRecord {
                     id: None,
                     organization_member_id: member_id,
                     project_id: p_opt,
                     activity_date: date_str.clone(),
-                    time_slot: ten_min_slot.clone(), // FIX: use 10-min slot, not hour-pinned
+                    time_slot: ten_min_slot.clone(), 
                     starts_at: iso_recorded.clone(),
                     keyboard_seconds: kb_secs,
                     mouse_seconds: mouse_secs,
@@ -866,7 +904,6 @@ async fn sync_internal(
                     duration_seconds: delta,
                     client_type: "desktop".to_string(),
                 });
-                // If usage failed, add them back
                 if !failed_apps.is_empty() || !failed_urls.is_empty() {
                     pm.add_usage(crate::persistence::OfflineUsage {
                         app_usage: failed_apps,
@@ -913,23 +950,19 @@ async fn perform_sync_with_context(
     let now_utc = chrono::Utc::now();
     let idle_secs = counter.idle_seconds.load(std::sync::atomic::Ordering::SeqCst);
     
-    // Threshold changed from 120s (2m) to 1200s (20m)
     if idle_secs >= 1200 {
         let is_open = state.is_idle_dialog_open.load(std::sync::atomic::Ordering::SeqCst);
         let idle_mins = idle_secs / 60;
         
-        // Always emit or emit update if already open
         use tauri::Emitter;
         if !is_open {
             state.is_idle_dialog_open.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = handle.emit("show-idle-prompt", idle_mins);
         } else {
-            // Send update to frontend to increment minutes in the modal
             let _ = handle.emit("update-idle-time", idle_mins);
         }
     }
 
-    // FIX: Scope Token & User ID super pendek agar tidak mengunci loop sync
     let credentials = {
         let token_guard = state.auth_token.lock().await;
         let user_id_guard = state.user_id.lock().await;
@@ -952,17 +985,13 @@ async fn perform_sync_with_context(
             }
         };
 
-        // 1. Sync metrics to server (Delta sync)
         if is_tracking || counter.keys_count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             sync_internal(state, counter, &token, member_id, p_opt, now_utc, &user_id).await;
         }
 
-        // 2. Snap to Server (Reverse sync) - ensures desktop matches web
         if state.supabase.is_network_available() {
-            // STEP A: Flush old offline data FIRST so the server has everything before we read
             flush_offline_queue(state.clone(), token.to_string()).await;
 
-            // STEP B: Now read the settled, authoritative total from the server
             let org_id = state.organization_id.load(std::sync::atomic::Ordering::SeqCst);
             let server_total = if let Some(pid) = p_opt {
                 state.supabase.get_project_stats(&token, member_id, pid).await.ok()
@@ -1002,7 +1031,6 @@ async fn start_screenshot_loop(state: Arc<AppState>) {
     let mut cached_settings: Option<crate::models::ScreenshotSetting> = None;
 
     loop {
-        // FIX FATAL: Mengambil clone token dengan instant scope, lock langsung di-drop!
         let auth = {
             let token_guard = state.auth_token.lock().await;
             token_guard.clone()
@@ -1018,8 +1046,6 @@ async fn start_screenshot_loop(state: Arc<AppState>) {
                 let block_minute = (now.minute() / 10) * 10;
                 let block_start = now.with_minute(block_minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap();
                 
-                // FIX: Cache settings to avoid 3600 API calls per hour.
-                // Fetch settings once per 10-minute block or when org changes.
                 if current_block_start != Some(block_start) || cached_settings.is_none() {
                     if let Ok(settings) = state.supabase.get_screenshot_settings(&token, member_id, org_id).await {
                         cached_settings = Some(settings.clone());
@@ -1052,49 +1078,60 @@ async fn start_screenshot_loop(state: Arc<AppState>) {
                             if now >= *next_shot {
                                 pending_shots.remove(0);
                                 log_event("Capturing scheduled screenshot...");
-                                if let Ok(all_data) = crate::screenshot::capture_and_process(settings.blur_screenshots) {
-                                    for (i, data) in all_data.into_iter().enumerate() {
-                                        match state.supabase.upload_screenshot(&token, member_id, data.clone()).await {
-                                            Ok(_public_url) => {
-                                                log_event(&format!("Screenshot {} uploaded to storage.", i+1));
-                                                
-                                                let project_id_val = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
-                                                let p_opt = if project_id_val != 0 { Some(project_id_val) } else { None };
-                                                let task_id_val = state.task_id.load(std::sync::atomic::Ordering::SeqCst);
-                                                let t_opt = if task_id_val != 0 { Some(task_id_val) } else { None };
-                                                
-                                                let now_utc = chrono::Utc::now();
-                                                let slot_minute = (now_utc.minute() / 10) * 10;
-                                                let slot_str = now_utc.with_minute(slot_minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap().to_rfc3339();
-                                                
-                                                let activity_id = state.supabase.upsert_activity_rpc(
-                                                    &token, 
-                                                    member_id, 
-                                                    p_opt, 
-                                                    &slot_str, 
-                                                    0, 0, 0, 0, 0
-                                                ).await.ok().flatten();
-                                                
-                                                let ss_record = crate::models::ScreenshotRecord {
-                                                    id: None,
-                                                    organization_member_id: member_id,
-                                                    project_id: p_opt,
-                                                    task_id: t_opt,
-                                                    activity_id,
-                                                    screenshot_date: now_utc.format("%Y-%m-%d").to_string(),
-                                                    time_slot: slot_str,
-                                                    recorded_at: now_utc.to_rfc3339(),
-                                                    full_url: _public_url.clone(),
-                                                    thumb_url: _public_url,
-                                                    screen_number: i as i32 + 1,
-                                                };
-                                                let _ = state.supabase.register_screenshot(&token, ss_record).await;
-                                                log_event(&format!("Screenshot {} uploaded and registered.", i+1));
-                                            },
-                                            Err(e) => log_event(&format!("Screenshot {} upload failed: {}", i+1, e)),
-                                        }
-                                    }
-                                }
+                                                    let (window_title, process_name) = if let Ok(win) = active_win_pos_rs::get_active_window() {
+                                                        let app = win.process_path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                                                        (Some(win.title), Some(app))
+                                                    } else {
+                                                        (None, None)
+                                                    };
+
+                                                    if let Ok(all_data) = crate::screenshot::capture_and_process(settings.blur_screenshots, window_title.as_deref()) {
+
+                                                    for (i, data) in all_data.into_iter().enumerate() {
+                                                        // Integrated HMAC-Signed Proxy Upload
+                                                        match upload_screenshot_to_proxy_internal(data.clone(), member_id.to_string()).await {
+                                                            Ok(_public_url) => {
+                                                                log_event(&format!("Screenshot {} uploaded via Proxy. Active Window: {:?}", i+1, window_title));
+                                                                
+                                                                let project_id_val = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
+                                                                let p_opt = if project_id_val != 0 { Some(project_id_val) } else { None };
+                                                                let task_id_val = state.task_id.load(std::sync::atomic::Ordering::SeqCst);
+                                                                let t_opt = if task_id_val != 0 { Some(task_id_val) } else { None };
+                                                                
+                                                                let now_utc = chrono::Utc::now();
+                                                                let slot_minute = (now_utc.minute() / 10) * 10;
+                                                                let slot_str = now_utc.with_minute(slot_minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap().to_rfc3339();
+                                                                
+                                                                let activity_id = state.supabase.upsert_activity_rpc(
+                                                                    &token, 
+                                                                    member_id, 
+                                                                    p_opt, 
+                                                                    &slot_str, 
+                                                                    0, 0, 0, 0, 0
+                                                                ).await.ok().flatten();
+                                                                
+                                                                let ss_record = crate::models::ScreenshotRecord {
+                                                                    id: None,
+                                                                    organization_member_id: member_id,
+                                                                    project_id: p_opt,
+                                                                    task_id: t_opt,
+                                                                    activity_id,
+                                                                    screenshot_date: now_utc.format("%Y-%m-%d").to_string(),
+                                                                    time_slot: slot_str,
+                                                                    recorded_at: now_utc.to_rfc3339(),
+                                                                    full_url: _public_url.clone(),
+                                                                    thumb_url: _public_url,
+                                                                    screen_number: i as i32 + 1,
+                                                                    active_window: window_title.clone(),
+                                                                    active_process: process_name.clone(),
+                                                                };
+                                                                let _ = state.supabase.register_screenshot(&token, ss_record).await;
+                                                                log_event(&format!("Screenshot {} uploaded and registered with window metadata.", i+1));
+                                                            },
+                                                            Err(e) => log_event(&format!("Screenshot {} proxy upload failed: {}", i+1, e)),
+                                                        }
+                                                    }
+                                                }
                             }
                         }
                     }
@@ -1108,6 +1145,16 @@ async fn start_screenshot_loop(state: Arc<AppState>) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = dotenvy::dotenv();
+    
+    // Linux Environment Diagnostic
+    #[cfg(target_os = "linux")]
+    {
+        let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_string());
+        log_event(&format!("Linux session type detected: {}", session_type));
+        if session_type == "wayland" {
+            log_event("Wayland detected: Using XDG Portal & Security Checker for screenshots.");
+        }
+    }
     let supabase_url = std::env::var("SUPABASE_URL")
         .or_else(|_| {
             option_env!("SUPABASE_URL").map(String::from).ok_or("MISSING")
@@ -1167,13 +1214,12 @@ pub fn run() {
         .setup(move |app| {
             init_logger(&app.handle());
             app_state.minimize_to_tray.store(true, std::sync::atomic::Ordering::SeqCst);
-            // Start background heartbeat INSIDE setup (inside Tokio runtime)
+
+            let sec = crate::security_checker::check_session_security();
+            log_event(&format!("[Security] Session type: {}. Isolated XWayland: {}", sec.session_type, sec.is_isolated));
+
             supabase_client.clone().start_heartbeat();
             let pm = PersistenceManager::new(&app.handle());
-            if let Some(_ls) = pm.load_state() {
-                // Don't restore a global timer from just anything at startup anymore.
-                // It will be loaded per-org when an org is selected/switched.
-            }
             
             {
                 let mut p_lock = app_state.persistence.blocking_lock();
@@ -1279,6 +1325,7 @@ pub fn run() {
             clear_local_cache,
             get_tasks,
             take_screenshot,
+            upload_screenshot_to_proxy, // <--- BERHASIL TERDAFTAR DI SINI!
             get_organizations,
             get_logs,
             write_log,

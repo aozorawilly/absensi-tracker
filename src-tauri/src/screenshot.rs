@@ -12,6 +12,22 @@ trait GNOMEScreenshot {
     fn screenshot(&self, include_cursor: bool, flash: bool, filename: &str) -> zbus::Result<(bool, String)>;
 }
 
+#[cfg(target_os = "linux")]
+#[zbus::proxy(
+    interface = "org.freedesktop.portal.Screenshot",
+    default_service = "org.freedesktop.portal.Desktop",
+    default_path = "/org/freedesktop/portal/desktop"
+)]
+trait PortalScreenshot {
+    /// Request a screenshot. This is the universal Wayland way.
+    /// Note: This will trigger a system dialog asking for permission.
+    fn screenshot(
+        &self,
+        parent_window: &str,
+        options: std::collections::HashMap<&str, zbus::zvariant::Value<'_>>,
+    ) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
+}
+
 /// Captures all screens and returns a list of JPEG buffers (one per screen).
 pub fn capture_screen(blur_factor: Option<u32>) -> Option<Vec<Vec<u8>>> {
     let screens = Screen::all().ok()?;
@@ -93,6 +109,24 @@ pub fn capture_screen(blur_factor: Option<u32>) -> Option<Vec<Vec<u8>>> {
                     let _ = std::fs::remove_file(&path);
                 }
             }
+
+            // 2. Standard XDG Portal Fallback (Works on KDE, Sway, and Wayland)
+            let portal_result: zbus::Result<zbus::zvariant::OwnedObjectPath> = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async {
+                    let connection = zbus::Connection::session().await?;
+                    let proxy = PortalScreenshotProxy::new(&connection).await?;
+                    let mut options = std::collections::HashMap::new();
+                    options.insert("handle_token", zbus::zvariant::Value::from("ubig_ss_token"));
+                    options.insert("interactive", zbus::zvariant::Value::from(false)); // Non-interactive if possible
+                    proxy.screenshot("", options).await
+                });
+
+            if portal_result.is_ok() {
+                log_event("Triggered XDG Desktop Portal screenshot request.");
+                // NOTE: Portal returns a Request path. The image is saved to a location based on user choice/default.
+                // For a fully silent tracker, Portal is the 'last resort' as it often prompts.
+            }
         }
         None
     } else {
@@ -100,7 +134,32 @@ pub fn capture_screen(blur_factor: Option<u32>) -> Option<Vec<Vec<u8>>> {
     }
 }
 
-pub fn capture_and_process(blur: bool) -> Result<Vec<Vec<u8>>, String> {
+pub fn capture_and_process(blur: bool, active_window: Option<&str>) -> Result<Vec<Vec<u8>>, String> {
     let factor = if blur { Some(10) } else { None };
-    capture_screen(factor).ok_or_else(|| "Failed to capture screen".to_string())
+    let screens = capture_screen(factor).ok_or_else(|| "Failed to capture screen".to_string())?;
+
+    // Security check: filter out any suspiciously small screenshots or black-screen isolation
+    let validated: Vec<Vec<u8>> = screens
+        .into_iter()
+        .filter(|data| {
+            // Decode JPEG to check actual image dimensions
+            if let Ok(img) = screenshots::image::load_from_memory(data) {
+                let (w, h) = (img.width(), img.height());
+                if !crate::security_checker::verify_screenshot_integrity(w, h, data, active_window) {
+                    log_event(&format!(
+                        "Screenshot DROPPED ({}x{}) — potential Wayland-isolation or black-screen bypass.",
+                        w, h
+                    ));
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    if validated.is_empty() {
+        Err("All screenshots were rejected by integrity check.".to_string())
+    } else {
+        Ok(validated)
+    }
 }
