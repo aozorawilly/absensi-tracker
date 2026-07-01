@@ -142,6 +142,7 @@ impl SupabaseClient {
         Err("Member ID not found for this organization".to_string())
     }
 
+    #[allow(dead_code)]
     pub async fn get_projects(&self, token: &str, org_id: i64) -> Result<Vec<Project>, String> {
         self.get_projects_for_member(token, 0, org_id).await
     }
@@ -435,6 +436,36 @@ impl SupabaseClient {
         }
     }
 
+    pub async fn rollback_idle_time(
+        &self,
+        token: &str,
+        member_id: i64,
+        start_utc: chrono::DateTime<chrono::Utc>,
+        end_utc: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        let url = format!("{}/rest/v1/rpc/rollback_idle_data", self.url);
+        let body = serde_json::json!({
+            "p_member_id": member_id,
+            "p_start_time": start_utc.to_rfc3339(),
+            "p_end_time": end_utc.to_rfc3339(),
+        });
+
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Idle rollback failed: {}", response.status()))
+        }
+    }
+
     pub async fn upsert_app_usage_rpc(
         &self,
         token: &str,
@@ -568,6 +599,7 @@ impl SupabaseClient {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn sync_app_usage(&self, token: &str, logs: Vec<AppUsageLog>) -> Result<(), String> {
         let url = format!("{}/rest/v1/app_usage_logs", self.url);
         let response = self
@@ -587,6 +619,7 @@ impl SupabaseClient {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn sync_url_usage(&self, token: &str, logs: Vec<UrlUsageLog>) -> Result<(), String> {
         let url = format!("{}/rest/v1/url_usage_logs", self.url);
         let response = self
@@ -803,6 +836,7 @@ pub struct AppState {
     pub persistence: Mutex<Option<crate::persistence::PersistenceManager>>,
     pub last_metric_sync: Mutex<chrono::DateTime<chrono::Utc>>,
     pub is_idle_dialog_open: std::sync::atomic::AtomicBool,
+    pub saved_idle_seconds: std::sync::atomic::AtomicI32,
     pub minimize_to_tray: std::sync::atomic::AtomicBool,
     /// Tracks total seconds already sent per time_slot key.
     /// This prevents duplicate counting when offline queue is replayed.

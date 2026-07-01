@@ -12,22 +12,6 @@ trait GNOMEScreenshot {
     fn screenshot(&self, include_cursor: bool, flash: bool, filename: &str) -> zbus::Result<(bool, String)>;
 }
 
-#[cfg(target_os = "linux")]
-#[zbus::proxy(
-    interface = "org.freedesktop.portal.Screenshot",
-    default_service = "org.freedesktop.portal.Desktop",
-    default_path = "/org/freedesktop/portal/desktop"
-)]
-trait PortalScreenshot {
-    /// Request a screenshot. This is the universal Wayland way.
-    /// Note: This will trigger a system dialog asking for permission.
-    fn screenshot(
-        &self,
-        parent_window: &str,
-        options: std::collections::HashMap<&str, zbus::zvariant::Value<'_>>,
-    ) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
-}
-
 /// Captures all screens and returns a list of JPEG buffers (one per screen).
 pub fn capture_screen(blur_factor: Option<u32>) -> Option<Vec<Vec<u8>>> {
     let screens = Screen::all().ok()?;
@@ -110,22 +94,10 @@ pub fn capture_screen(blur_factor: Option<u32>) -> Option<Vec<Vec<u8>>> {
                 }
             }
 
-            // 2. Standard XDG Portal Fallback (Works on KDE, Sway, and Wayland)
-            let portal_result: zbus::Result<zbus::zvariant::OwnedObjectPath> = tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(async {
-                    let connection = zbus::Connection::session().await?;
-                    let proxy = PortalScreenshotProxy::new(&connection).await?;
-                    let mut options = std::collections::HashMap::new();
-                    options.insert("handle_token", zbus::zvariant::Value::from("ubig_ss_token"));
-                    options.insert("interactive", zbus::zvariant::Value::from(false)); // Non-interactive if possible
-                    proxy.screenshot("", options).await
-                });
-
-            if portal_result.is_ok() {
-                log_event("Triggered XDG Desktop Portal screenshot request.");
-                // NOTE: Portal returns a Request path. The image is saved to a location based on user choice/default.
-                // For a fully silent tracker, Portal is the 'last resort' as it often prompts.
+            // Try CLI fallback if D-Bus screenshot wasn't successful or available
+            if let Some(cli_ss) = capture_wayland_cli() {
+                log_event("Captured silent screenshot via Wayland CLI fallback");
+                return Some(vec![cli_ss]);
             }
         }
         None
@@ -134,32 +106,63 @@ pub fn capture_screen(blur_factor: Option<u32>) -> Option<Vec<Vec<u8>>> {
     }
 }
 
-pub fn capture_and_process(blur: bool, active_window: Option<&str>) -> Result<Vec<Vec<u8>>, String> {
-    let factor = if blur { Some(10) } else { None };
-    let screens = capture_screen(factor).ok_or_else(|| "Failed to capture screen".to_string())?;
+#[cfg(target_os = "linux")]
+fn capture_wayland_cli() -> Option<Vec<u8>> {
+    let temp_path = std::env::temp_dir().join(format!("ubig_ss_{}.png", chrono::Utc::now().timestamp()));
+    let temp_str = temp_path.to_string_lossy().to_string();
 
-    // Security check: filter out any suspiciously small screenshots or black-screen isolation
-    let validated: Vec<Vec<u8>> = screens
-        .into_iter()
-        .filter(|data| {
-            // Decode JPEG to check actual image dimensions
-            if let Ok(img) = screenshots::image::load_from_memory(data) {
-                let (w, h) = (img.width(), img.height());
-                if !crate::security_checker::verify_screenshot_integrity(w, h, data, active_window) {
-                    log_event(&format!(
-                        "Screenshot DROPPED ({}x{}) — potential Wayland-isolation or black-screen bypass.",
-                        w, h
-                    ));
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
+    let mut captured = false;
 
-    if validated.is_empty() {
-        Err("All screenshots were rejected by integrity check.".to_string())
-    } else {
-        Ok(validated)
+    // 1. Try gnome-screenshot
+    if std::process::Command::new("gnome-screenshot")
+        .args(&["-f", &temp_str])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        captured = true;
     }
+
+    // 2. Try spectacle (KDE) if not captured
+    if !captured {
+        if std::process::Command::new("spectacle")
+            .args(&["-b", "-n", "-o", &temp_str])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            captured = true;
+        }
+    }
+
+    // 3. Try grim (wlroots/sway/hyprland) if not captured
+    if !captured {
+        if std::process::Command::new("grim")
+            .arg(&temp_str)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            captured = true;
+        }
+    }
+
+    if captured {
+        if let Ok(img) = screenshots::image::open(&temp_str) {
+            let mut jpeg_data = Vec::new();
+            let mut encoder = screenshots::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_data, 60);
+            if encoder.encode_image(&img).is_ok() {
+                let _ = std::fs::remove_file(&temp_str);
+                return Some(jpeg_data);
+            }
+        }
+        let _ = std::fs::remove_file(&temp_str);
+    }
+
+    None
+}
+
+pub fn capture_and_process(blur: bool) -> Result<Vec<Vec<u8>>, String> {
+    let factor = if blur { Some(10) } else { None };
+    capture_screen(factor).ok_or_else(|| "Failed to capture screen".to_string())
 }

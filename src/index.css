@@ -771,8 +771,8 @@ body {
     flex-shrink: 0;
     border-radius: 50%;
     border: none;
-    background: #E9ECEF;
-    color: var(--text-muted);
+    background: #2b91f7d0;
+    color: var(--white);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -788,8 +788,8 @@ body {
 }
 
 .inline-play-btn.active {
-    background: var(--primary);
-    color: var(--white);
+    background: var(--white);
+    color: var(--primary);
 }
 
 .inline-play-btn.disabled {

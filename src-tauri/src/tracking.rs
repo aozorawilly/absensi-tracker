@@ -16,8 +16,11 @@ pub struct ActivityCounter {
     pub combined_active_seconds: AtomicI32, // WAS active (input) this second
     pub tracked_seconds_since_sync: AtomicI32, // Wall clock seconds spent tracking
     pub idle_seconds: AtomicI32,
+    #[allow(dead_code)]
     pub last_kb_time: Mutex<chrono::DateTime<chrono::Local>>,
+    #[allow(dead_code)]
     pub last_mouse_time: Mutex<chrono::DateTime<chrono::Local>>,
+    #[allow(dead_code)]
     pub last_mouse_pos: Mutex<(i32, i32)>,
     pub is_tracking: std::sync::atomic::AtomicBool,
     pub last_window: Mutex<Option<String>>,
@@ -26,6 +29,7 @@ pub struct ActivityCounter {
     pub app_sessions: Mutex<HashMap<String, i32>>,
     pub url_usage: Mutex<HashMap<String, (String, String, i32)>>,
     pub last_real_url: Mutex<Option<(String, String, String)>>,
+    #[allow(dead_code)]
     pub transient_seconds: AtomicI32,
 }
 
@@ -58,6 +62,7 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
     // 1. Thread for Active Window and URL tracking (Every 1 second)
     let c1 = counter.clone();
     std::thread::spawn(move || {
+        let mut prev_combined = c1.combined_active_seconds.load(Ordering::SeqCst);
         // Initialize COM for this thread (C# parity handled this automatically)
         #[cfg(target_os = "windows")]
         unsafe {
@@ -92,10 +97,31 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
                         let lower_app = raw_app.to_lowercase();
 
                     // --- CROSS-PLATFORM IDLE DETECTION ---
-                    let idle_secs = get_idle_seconds();
+                    let mut idle_secs = get_idle_seconds();
                     
-                    // Update shared idle state for the UI popup
-                    c1.idle_seconds.store(idle_secs as i32, Ordering::SeqCst);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let is_wayland = std::env::var("XDG_SESSION_TYPE")
+                            .map(|v| v.to_lowercase() == "wayland")
+                            .unwrap_or(false);
+
+                        if is_wayland {
+                            let current_combined = c1.combined_active_seconds.load(Ordering::SeqCst);
+                            if current_combined != prev_combined {
+                                c1.idle_seconds.store(0, Ordering::SeqCst);
+                            } else {
+                                c1.idle_seconds.fetch_add(1, Ordering::SeqCst);
+                            }
+                            prev_combined = current_combined;
+                            idle_secs = c1.idle_seconds.load(Ordering::SeqCst) as u64;
+                        } else {
+                            c1.idle_seconds.store(idle_secs as i32, Ordering::SeqCst);
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        c1.idle_seconds.store(idle_secs as i32, Ordering::SeqCst);
+                    }
 
                     // --- Noise Filter (Hubstaff-style) ---
                     let clean_title = clean_window_title(&title);
@@ -159,6 +185,17 @@ pub fn start_tracking(counter: Arc<ActivityCounter>, ext_state: Arc<crate::serve
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     });
+
+    
+    #[cfg(target_os = "linux")]
+    {
+        let is_wayland = std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.to_lowercase() == "wayland")
+            .unwrap_or(false);
+        if is_wayland {
+            start_evdev_tracking(counter.clone());
+        }
+    }
 
     // 2. Thread for basic input tracking
     let c2 = counter.clone();
@@ -258,6 +295,7 @@ fn is_noise_window(title: &str, lower_app: &str) -> bool {
     false
 }
 
+#[allow(dead_code)]
 fn is_browser(lower_app: &str) -> bool {
     lower_app.contains("chrome")
         || lower_app.contains("edge")
@@ -347,7 +385,7 @@ fn clean_window_title(title: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn get_browser_url(app_name: &str, window_title: &str) -> Option<String> {
+fn get_browser_url(_app_name: &str, _window_title: &str) -> Option<String> {
     use uiautomation::UIAutomation;
     use uiautomation::types::UIProperty;
 
@@ -471,3 +509,113 @@ fn get_idle_seconds() -> u64 {
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     { 0 }
 }
+
+#[cfg(target_os = "linux")]
+fn start_evdev_tracking(counter: Arc<ActivityCounter>) {
+    use std::fs::{File, read_dir};
+    use std::io::Read;
+    
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct TimeVal {
+        tv_sec: i64,
+        tv_usec: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct InputEvent {
+        time: TimeVal,
+        type_: u16,
+        code: u16,
+        value: i32,
+    }
+
+    let paths = match read_dir("/dev/input") {
+        Ok(entries) => entries,
+        Err(_) => {
+            log_event("evdev: Cannot read /dev/input directory");
+            return;
+        }
+    };
+
+    for entry in paths {
+        if let Ok(entry) = entry {
+            let path = entry.path();
+            let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+            if file_name.starts_with("event") {
+                let path_clone = path.clone();
+                let counter_clone = counter.clone();
+                std::thread::spawn(move || {
+                    let mut file = match File::open(&path_clone) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            // Silent fail: some devices won't be readable or keyboard/mouse-related
+                            return;
+                        }
+                    };
+
+                    log_event(&format!("evdev: Successfully opened input device {:?}", path_clone));
+
+                    let event_size = std::mem::size_of::<InputEvent>();
+                    let mut buf = vec![0u8; event_size];
+
+                    let mut last_kb_tick = chrono::Local::now();
+                    let mut last_mouse_tick = chrono::Local::now();
+                    let mut last_combined_tick = chrono::Local::now();
+                    
+                    while file.read_exact(&mut buf).is_ok() {
+                        if !counter_clone.is_tracking.load(Ordering::SeqCst) {
+                            continue;
+                        }
+
+                        let event: InputEvent = unsafe { std::ptr::read(buf.as_ptr() as *const _) };
+                        
+                        let mut has_input = false;
+                        // EV_KEY is 1
+                        if event.type_ == 1 {
+                            if event.value == 1 {
+                                let is_mouse_btn = event.code >= 272 && event.code <= 280; // BTN_LEFT to BTN_TASK
+                                if is_mouse_btn {
+                                    counter_clone.clicks_count.fetch_add(1, Ordering::SeqCst);
+                                    let now = chrono::Local::now();
+                                    if (now - last_mouse_tick).num_seconds() >= 1 {
+                                        counter_clone.mouse_active_seconds.fetch_add(1, Ordering::SeqCst);
+                                        last_mouse_tick = now;
+                                    }
+                                } else {
+                                    counter_clone.keys_count.fetch_add(1, Ordering::SeqCst);
+                                    let now = chrono::Local::now();
+                                    if (now - last_kb_tick).num_seconds() >= 1 {
+                                        counter_clone.kb_active_seconds.fetch_add(1, Ordering::SeqCst);
+                                        last_kb_tick = now;
+                                    }
+                                }
+                                counter_clone.idle_seconds.store(0, Ordering::SeqCst);
+                                has_input = true;
+                            }
+                        } else if event.type_ == 2 || event.type_ == 3 {
+                            // EV_REL (2) or EV_ABS (3) relative or absolute pointer movement
+                            counter_clone.idle_seconds.store(0, Ordering::SeqCst);
+                            let now = chrono::Local::now();
+                            if (now - last_mouse_tick).num_seconds() >= 1 {
+                                counter_clone.mouse_active_seconds.fetch_add(1, Ordering::SeqCst);
+                                last_mouse_tick = now;
+                            }
+                            has_input = true;
+                        }
+
+                        if has_input {
+                            let now = chrono::Local::now();
+                            if (now - last_combined_tick).num_seconds() >= 1 {
+                                counter_clone.combined_active_seconds.fetch_add(1, Ordering::SeqCst);
+                                last_combined_tick = now;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+

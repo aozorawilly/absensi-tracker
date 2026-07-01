@@ -1,4 +1,8 @@
 import React, { useState, useEffect, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { ask, message } from "@tauri-apps/plugin-dialog";
+import { check } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 
 interface Task {
     id: number;
@@ -89,7 +93,6 @@ export function TaskList({
             return;
         }
         try {
-            const { invoke } = await import("@tauri-apps/api/core");
             const newTask: any = await invoke("create_task", { name: newTaskName, projectId: selectedProjectId });
             if (onTasksChange) onTasksChange([...tasks, newTask]);
             setNewTaskName("");
@@ -101,7 +104,6 @@ export function TaskList({
     const handleSaveEdit = async () => {
         if (editingTaskId && editingName.trim()) {
             try {
-                const { invoke } = await import("@tauri-apps/api/core");
                 await invoke("update_task", { taskId: editingTaskId, name: editingName });
                 if (onTasksChange) onTasksChange(tasks.map(t => t.id === editingTaskId ? { ...t, name: editingName } : t));
             } catch (err) { console.error(err); }
@@ -114,14 +116,12 @@ export function TaskList({
         const taskName = taskToDelete ? taskToDelete.name : "this task";
 
         try {
-            const { ask } = await import("@tauri-apps/plugin-dialog");
             const confirmed = await ask(`Are you sure you want to delete this task: ${taskName}?`, {
                 title: 'Confirm Delete',
                 kind: 'warning',
             });
             if (!confirmed) return;
 
-            const { invoke } = await import("@tauri-apps/api/core");
             await invoke("delete_task", { taskId });
             if (onTasksChange) onTasksChange(tasks.filter(t => t.id !== taskId));
             if (selectedTaskId === taskId) onTaskSelect(0);
@@ -135,10 +135,6 @@ export function TaskList({
 
     const handleCheckUpdate = async () => {
         try {
-            const { check } = await import("@tauri-apps/plugin-updater");
-            const { relaunch } = await import("@tauri-apps/plugin-process");
-            const { ask, message } = await import("@tauri-apps/plugin-dialog");
-
             const update = await check();
             if (update) {
                 const confirmed = await ask(
@@ -155,7 +151,6 @@ export function TaskList({
         } catch (error) {
             console.error("Update check failed:", error);
             try {
-                const { message } = await import("@tauri-apps/plugin-dialog");
                 await message(`Gagal mengecek update: ${error}. Catatan: Fitur update biasanya hanya berjalan di versi produksi (Installer), bukan saat mode development.`, { title: 'Update Error', kind: 'error' });
             } catch (innerError) {
                 console.error("Failed to show error dialog:", innerError);

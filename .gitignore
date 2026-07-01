@@ -26,6 +26,7 @@ dist-ssr
 # Sensitive Data
 .env
 sync_logs.txt
+*.txt
 db_output.json
 tmp_*.mjs
 
