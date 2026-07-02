@@ -4,6 +4,7 @@ mod screenshot;
 mod server;
 mod supabase;
 mod tracking;
+mod tracker;
 mod persistence;
 
 use crate::logging::{get_recent_logs, log_event, init_logger};
@@ -607,6 +608,11 @@ fn get_session_type() -> String {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     { "unknown".to_string() }
+}
+
+#[tauri::command]
+fn get_diagnostics() -> String {
+    tracker::get_diagnostics_report()
 }
 
 async fn flush_offline_queue(state: Arc<AppState>, token: String) {
@@ -1226,11 +1232,12 @@ pub fn run() {
         saved_idle_seconds: std::sync::atomic::AtomicI32::new(0),
         minimize_to_tray: std::sync::atomic::AtomicBool::new(true),
         slot_seconds_sent: std::sync::Mutex::new(std::collections::HashMap::new()),
+        tracker_manager: std::sync::Mutex::new(None),
     });
 
     let counter = Arc::new(ActivityCounter::new());
 
-    start_tracking(counter.clone(), extension_state.clone());
+    start_tracking(counter.clone(), extension_state.clone(), app_state.clone());
     start_server(extension_state.clone());
 
     let gitlab_token = std::env::var("GITLAB_TOKEN").unwrap_or_default();
@@ -1379,7 +1386,8 @@ pub fn run() {
             create_task,
             update_task,
             delete_task,
-            get_session_type
+            get_session_type,
+            get_diagnostics
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

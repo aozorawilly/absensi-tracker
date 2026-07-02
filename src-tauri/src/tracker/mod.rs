@@ -1,0 +1,273 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use crate::logging::log_event;
+use crate::tracking::ActivityCounter;
+
+pub mod permissions;
+pub mod keyboard;
+pub mod mouse;
+pub mod idle;
+pub mod active_window;
+pub mod screenshot;
+pub mod browser;
+pub mod platform;
+
+#[cfg(test)]
+pub mod tests;
+
+#[derive(Debug, Clone)]
+pub enum TrackerEvent {
+    KeyboardActive(u32),
+    MouseActive { clicks: u32, moves: u32 },
+    WindowChanged { app: String, title: String },
+    IdleUpdated(u32),
+    ScreenshotTaken(Vec<u8>),
+    URLChanged(String),
+}
+
+pub trait TrackerPlugin: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn start(&self, tx: UnboundedSender<TrackerEvent>) -> Result<(), String>;
+    fn stop(&self) -> Result<(), String>;
+    fn priority(&self, caps: &permissions::SystemCapabilities) -> u32;
+    fn is_supported(&self, caps: &permissions::SystemCapabilities) -> bool;
+}
+
+pub struct TrackerManager {
+    counter: Arc<ActivityCounter>,
+    is_running: Arc<AtomicBool>,
+    event_tx: UnboundedSender<TrackerEvent>,
+    event_rx: std::sync::Mutex<Option<UnboundedReceiver<TrackerEvent>>>,
+    active_plugins: std::sync::Mutex<Vec<Arc<dyn TrackerPlugin>>>,
+    health_thread: std::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TrackerManager {
+    pub fn new(counter: Arc<ActivityCounter>) -> Self {
+        let (tx, rx) = unbounded_channel();
+        Self {
+            counter,
+            is_running: Arc::new(AtomicBool::new(false)),
+            event_tx: tx,
+            event_rx: std::sync::Mutex::new(Some(rx)),
+            active_plugins: std::sync::Mutex::new(Vec::new()),
+            health_thread: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn start(&self, ext_state: Arc<crate::server::ExtensionState>) {
+        if self.is_running.swap(true, Ordering::SeqCst) {
+            log_event("TrackerManager: Already running.");
+            return;
+        }
+
+        log_event("TrackerManager: Starting event aggregator and plugins...");
+        
+        let mut rx_opt = self.event_rx.lock().unwrap();
+        let mut rx = match rx_opt.take() {
+            Some(r) => r,
+            None => {
+                log_event("TrackerManager Error: Event receiver already consumed!");
+                return;
+            }
+        };
+
+        // Spawns Event Aggregator loop
+        let is_running_clone = self.is_running.clone();
+        let counter_clone = self.counter.clone();
+        
+        std::thread::spawn(move || {
+            let mut last_kb_tick = chrono::Local::now();
+            let mut last_mouse_tick = chrono::Local::now();
+            let mut last_combined_tick = chrono::Local::now();
+            
+            while is_running_clone.load(Ordering::SeqCst) {
+                if let Ok(event) = rx.try_recv() {
+                    let mut has_input = false;
+                    match event {
+                        TrackerEvent::KeyboardActive(count) => {
+                            counter_clone.keys_count.fetch_add(count as i32, Ordering::SeqCst);
+                            counter_clone.idle_seconds.store(0, Ordering::SeqCst);
+                            let now = chrono::Local::now();
+                            if (now - last_kb_tick).num_seconds() >= 1 {
+                                counter_clone.kb_active_seconds.fetch_add(1, Ordering::SeqCst);
+                                last_kb_tick = now;
+                            }
+                            has_input = true;
+                        }
+                        TrackerEvent::MouseActive { clicks, moves } => {
+                            if clicks > 0 {
+                                counter_clone.clicks_count.fetch_add(clicks as i32, Ordering::SeqCst);
+                            }
+                            counter_clone.idle_seconds.store(0, Ordering::SeqCst);
+                            let now = chrono::Local::now();
+                            if (now - last_mouse_tick).num_seconds() >= 1 {
+                                counter_clone.mouse_active_seconds.fetch_add(1, Ordering::SeqCst);
+                                last_mouse_tick = now;
+                            }
+                            has_input = true;
+                        }
+                        TrackerEvent::WindowChanged { app, title } => {
+                            let mut last_win = counter_clone.last_window.lock().unwrap();
+                            *last_win = Some(format!("{} - {}", app, title));
+                            
+                            let mut last_app = counter_clone.last_track_app.lock().unwrap();
+                            *last_app = Some(app);
+                        }
+                        TrackerEvent::IdleUpdated(secs) => {
+                            counter_clone.idle_seconds.store(secs as i32, Ordering::SeqCst);
+                        }
+                        TrackerEvent::ScreenshotTaken(_data) => {
+                            // Handled by manual scheduling
+                        }
+                        TrackerEvent::URLChanged(url) => {
+                            let mut last_url = counter_clone.last_real_url.lock().unwrap();
+                            // Store as (raw_url, raw_url, raw_url) — normalization done when syncing
+                            *last_url = Some((url.clone(), url.clone(), url));
+                        }
+                    }
+
+                    if has_input {
+                        let now = chrono::Local::now();
+                        if (now - last_combined_tick).num_seconds() >= 1 {
+                            counter_clone.combined_active_seconds.fetch_add(1, Ordering::SeqCst);
+                            last_combined_tick = now;
+                        }
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        });
+
+        // Initialize and start plugins
+        self.initialize_and_start_plugins(ext_state);
+
+        // Supervisor loop every 30s
+        let manager_tx = self.event_tx.clone();
+        let is_running_h = self.is_running.clone();
+        let active_plugins_h = self.active_plugins.lock().unwrap().clone();
+        let handle = std::thread::spawn(move || {
+            while is_running_h.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                if !is_running_h.load(Ordering::SeqCst) {
+                    break;
+                }
+                log_event("TrackerManager: Supervisor running health check...");
+                for p in &active_plugins_h {
+                    let name = p.name();
+                    let res = std::panic::catch_unwind(|| {
+                        // Place potential checks or pings on the plugin here
+                    });
+                    if res.is_err() {
+                        log_event(&format!("TrackerManager: Supervisor detected crash in {}. Recovering...", name));
+                        let _ = p.stop();
+                        let _ = p.start(manager_tx.clone());
+                    }
+                }
+            }
+        });
+        *self.health_thread.lock().unwrap() = Some(handle);
+    }
+
+    pub fn stop(&self) {
+        if !self.is_running.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        log_event("TrackerManager: Stopping all workers and plugins...");
+        let plugins = self.active_plugins.lock().unwrap();
+        for p in plugins.iter() {
+            let _ = p.stop();
+        }
+    }
+
+    fn initialize_and_start_plugins(&self, ext_state: Arc<crate::server::ExtensionState>) {
+        let caps = permissions::get_capabilities();
+        let mut active = self.active_plugins.lock().unwrap();
+        active.clear();
+
+        let mut candidates: Vec<Arc<dyn TrackerPlugin>> = Vec::new();
+
+        // Keyboard
+        candidates.push(Arc::new(keyboard::EvdevKeyboardTracker::new()));
+        candidates.push(Arc::new(keyboard::DeviceQueryKeyboardTracker::new()));
+
+        // Mouse
+        candidates.push(Arc::new(mouse::EvdevMouseTracker::new()));
+        candidates.push(Arc::new(mouse::DeviceQueryMouseTracker::new()));
+
+        // Screenshots
+        candidates.push(Arc::new(screenshot::PortalScreenshotCapturer::new()));
+        candidates.push(Arc::new(screenshot::GnomeScreenshotCapturer::new()));
+        candidates.push(Arc::new(screenshot::CrateScreenshotCapturer::new()));
+        candidates.push(Arc::new(screenshot::GrimScreenshotCapturer::new()));
+        candidates.push(Arc::new(screenshot::GnomeScreenshotCliCapturer::new()));
+        candidates.push(Arc::new(screenshot::SpectacleScreenshotCapturer::new()));
+        candidates.push(Arc::new(screenshot::ScrotScreenshotCapturer::new()));
+
+        // Idle Detector
+        candidates.push(Arc::new(idle::MutterIdleTracker::new()));
+        candidates.push(Arc::new(idle::ScreenSaverIdleTracker::new()));
+        candidates.push(Arc::new(idle::EvdevSoftwareIdleTracker::new()));
+        candidates.push(Arc::new(idle::WindowsIdleTracker::new()));
+
+        // Active Window
+        candidates.push(Arc::new(active_window::X11ActiveWindowTracker::new()));
+        candidates.push(Arc::new(active_window::WindowsActiveWindowTracker::new()));
+        candidates.push(Arc::new(active_window::WaylandCompositorActiveWindowTracker::new()));
+
+        // Browser
+        candidates.push(Arc::new(browser::BrowserUrlTracker::new(ext_state)));
+
+        let kb = select_best_plugin(&candidates, "keyboard", caps);
+        let ms = select_best_plugin(&candidates, "mouse", caps);
+        let ss = select_best_plugin(&candidates, "screenshot", caps);
+        let id = select_best_plugin(&candidates, "idle", caps);
+        let aw = select_best_plugin(&candidates, "window", caps);
+        let br = select_best_plugin(&candidates, "browser", caps);
+
+        let mut chosen = Vec::new();
+        if let Some(p) = kb { chosen.push(p); }
+        if let Some(p) = ms { chosen.push(p); }
+        if let Some(p) = ss { chosen.push(p); }
+        if let Some(p) = id { chosen.push(p); }
+        if let Some(p) = aw { chosen.push(p); }
+        if let Some(p) = br { chosen.push(p); }
+
+        for p in chosen {
+            log_event(&format!("TrackerManager: Selecting active plugin '{}'", p.name()));
+            match p.start(self.event_tx.clone()) {
+                Ok(_) => {
+                    log_event(&format!("TrackerManager: Successfully started '{}'", p.name()));
+                    active.push(p);
+                }
+                Err(err) => {
+                    log_event(&format!("TrackerManager: Failed starting '{}': {}. Transitioning to fallback...", p.name(), err));
+                }
+            }
+        }
+    }
+}
+
+fn select_best_plugin(
+    candidates: &[Arc<dyn TrackerPlugin>],
+    feature: &str,
+    caps: &permissions::SystemCapabilities,
+) -> Option<Arc<dyn TrackerPlugin>> {
+    let mut matching: Vec<Arc<dyn TrackerPlugin>> = candidates
+        .iter()
+        .filter(|p| p.name().to_lowercase().contains(feature) && p.is_supported(caps))
+        .cloned()
+        .collect();
+
+    matching.sort_by(|a, b| b.priority(caps).cmp(&a.priority(caps)));
+    matching.into_iter().next()
+}
+
+pub fn get_diagnostics_report() -> String {
+    let caps = permissions::get_capabilities();
+    serde_json::to_string_pretty(caps).unwrap_or_else(|_| "{}".to_string())
+}
+

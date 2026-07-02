@@ -841,6 +841,7 @@ pub struct AppState {
     /// Tracks total seconds already sent per time_slot key.
     /// This prevents duplicate counting when offline queue is replayed.
     pub slot_seconds_sent: std::sync::Mutex<std::collections::HashMap<String, i32>>,
+    pub tracker_manager: std::sync::Mutex<Option<Arc<crate::tracker::TrackerManager>>>,
 }
 
 
