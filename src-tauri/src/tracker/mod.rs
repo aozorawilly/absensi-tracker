@@ -97,7 +97,7 @@ impl TrackerManager {
                             }
                             has_input = true;
                         }
-                        TrackerEvent::MouseActive { clicks, moves } => {
+                        TrackerEvent::MouseActive { clicks, moves: _ } => {
                             if clicks > 0 {
                                 counter_clone.clicks_count.fetch_add(clicks as i32, Ordering::SeqCst);
                             }

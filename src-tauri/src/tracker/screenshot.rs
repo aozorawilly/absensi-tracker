@@ -52,9 +52,9 @@ impl TrackerPlugin for PortalScreenshotCapturer {
         caps.portal_available
     }
 
-    fn start(&self, tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
+    fn start(&self, _tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
         self.running.store(true, Ordering::SeqCst);
-        let running_clone = self.running.clone();
+        let _running_clone = self.running.clone();
         
         std::thread::spawn(move || {
             // Screen tracking schedules captures on-demand. In our plugin manager,

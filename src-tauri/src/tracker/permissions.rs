@@ -105,7 +105,7 @@ fn detect_capabilities() -> SystemCapabilities {
                         Some("org.freedesktop.DBus"),
                         "NameHasOwner",
                         &("org.freedesktop.portal.Desktop",),
-                    ).await.map(|r: zbus::Response| r.body::<bool>().unwrap_or(false)).unwrap_or(false) {
+                    ).await.map(|r: zbus::message::Message| r.body().deserialize::<bool>().unwrap_or(false)).unwrap_or(false) {
                         caps.portal_available = true;
                     }
 
@@ -116,7 +116,7 @@ fn detect_capabilities() -> SystemCapabilities {
                         Some("org.freedesktop.DBus"),
                         "NameHasOwner",
                         &("org.gnome.Mutter.IdleMonitor",),
-                    ).await.map(|r: zbus::Response| r.body::<bool>().unwrap_or(false)).unwrap_or(false) {
+                    ).await.map(|r: zbus::message::Message| r.body().deserialize::<bool>().unwrap_or(false)).unwrap_or(false) {
                         caps.gnome_idle_available = true;
                     }
 
@@ -127,7 +127,7 @@ fn detect_capabilities() -> SystemCapabilities {
                         Some("org.freedesktop.DBus"),
                         "NameHasOwner",
                         &("org.freedesktop.ScreenSaver",),
-                    ).await.map(|r: zbus::Response| r.body::<bool>().unwrap_or(false)).unwrap_or(false) {
+                    ).await.map(|r: zbus::message::Message| r.body().deserialize::<bool>().unwrap_or(false)).unwrap_or(false) {
                         caps.screensaver_available = true;
                     }
                 }

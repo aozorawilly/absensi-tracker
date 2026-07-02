@@ -3,8 +3,7 @@ use crate::tracker::permissions::SystemCapabilities;
 use tokio::sync::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use crate::logging::log_event;
-use regex::Regex;
+
 
 pub struct BrowserUrlTracker {
     running: Arc<AtomicBool>,
@@ -66,7 +65,7 @@ impl TrackerPlugin for BrowserUrlTracker {
 
                 // 2. Try Extension socket fallback for both Windows & Linux
                 if url_found.is_none() {
-                    let mut ext_guard = ext_state_clone.current_url.lock().unwrap();
+                    let ext_guard = ext_state_clone.current_url.lock().unwrap();
                     if let Some(payload) = ext_guard.as_ref() {
                         // Check if payload is fresh (last 5 seconds)
                         if let Some(ts) = payload.timestamp {

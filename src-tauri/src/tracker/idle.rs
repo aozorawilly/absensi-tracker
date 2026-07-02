@@ -306,6 +306,7 @@ impl TrackerPlugin for WindowsIdleTracker {
         }
 
         let running_clone = self.running.clone();
+        #[allow(unused_variables)]
         let tx_clone = tx.clone();
 
         let handle = std::thread::spawn(move || {
