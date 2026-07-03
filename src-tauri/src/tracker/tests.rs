@@ -378,7 +378,7 @@ async fn test_live_e2e() {
         &token,
         member_id,
         Some(active_proj.id),
-        "End-To-End Tester CLI",
+        "Absensi Tracker",
         35, // seconds
         1,  // sessions
         &recorded_at,
