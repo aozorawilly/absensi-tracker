@@ -34,7 +34,8 @@ impl TrackerPlugin for EvdevKeyboardTracker {
         caps.session == "wayland" && caps.evdev_permission
     }
 
-    fn start(&self, _tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
+    #[allow(unused_variables)]
+    fn start(&self, tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
