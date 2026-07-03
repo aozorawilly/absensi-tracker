@@ -41,7 +41,8 @@ build_linux:
     name: "absensi-tracker-build-$CI_COMMIT_REF_NAME"
     expire_in: 1 month
     paths:
-      - src-tauri/target/release/
+      - src-tauri/target/release/app-desktop
+      - src-tauri/target/release/tauri-app
       - src-tauri/target/release/bundle/
 
   only:
