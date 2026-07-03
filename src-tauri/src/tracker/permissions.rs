@@ -175,15 +175,16 @@ fn detect_capabilities() -> SystemCapabilities {
     caps
 }
 
-fn is_command_available(cmd: &str) -> bool {
+#[allow(dead_code)]
+fn is_command_available(_cmd: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return false;
+        false
     }
     #[cfg(not(target_os = "windows"))]
     {
         std::process::Command::new("which")
-            .arg(cmd)
+            .arg(_cmd)
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)

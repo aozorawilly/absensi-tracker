@@ -3,6 +3,7 @@ use crate::tracker::permissions::SystemCapabilities;
 use tokio::sync::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use crate::logging::log_event;
 
 // 1. GNOME Mutter D-Bus Idle Monitor
@@ -43,13 +44,15 @@ impl TrackerPlugin for MutterIdleTracker {
         caps.gnome_idle_available
     }
 
-    fn start(&self, tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
+    fn start(&self, _tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
 
+        #[cfg(target_os = "linux")]
         let running_clone = self.running.clone();
-        let tx_clone = tx.clone();
+        #[cfg(target_os = "linux")]
+        let tx_clone = _tx.clone();
 
         let handle = std::thread::spawn(move || {
             #[cfg(target_os = "linux")]
@@ -152,13 +155,15 @@ impl TrackerPlugin for ScreenSaverIdleTracker {
         caps.screensaver_available
     }
 
-    fn start(&self, tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
+    fn start(&self, _tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
 
+        #[cfg(target_os = "linux")]
         let running_clone = self.running.clone();
-        let tx_clone = tx.clone();
+        #[cfg(target_os = "linux")]
+        let tx_clone = _tx.clone();
 
         let handle = std::thread::spawn(move || {
             #[cfg(target_os = "linux")]

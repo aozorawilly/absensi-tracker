@@ -55,13 +55,10 @@ impl TrackerPlugin for BrowserUrlTracker {
             let mut last_reported_url = String::new();
 
             while running_clone.load(Ordering::SeqCst) {
-                let mut url_found = None;
-
-                // 1. Try Windows UIAutomation if on Windows
                 #[cfg(target_os = "windows")]
-                {
-                    url_found = get_windows_browser_url();
-                }
+                let mut url_found = get_windows_browser_url();
+                #[cfg(not(target_os = "windows"))]
+                let mut url_found = None;
 
                 // 2. Try Extension socket fallback for both Windows & Linux
                 if url_found.is_none() {

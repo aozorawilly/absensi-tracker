@@ -436,3 +436,96 @@ async fn test_live_e2e() {
     writeln!(f, "\n=== END OF REPORT ===").unwrap();
     f.flush().unwrap();
 }
+
+#[test]
+fn test_local_state_serialization_and_defaults() {
+    let raw_v1_json = r#"{
+        "last_update_date": "2026-07-02",
+        "last_user_id": "test-uuid-1234",
+        "auth_token": "token-xyz-5678",
+        "user_email": "user@ubig.co",
+        "user_nickname": "Ubig Tester",
+        "org_seconds": {}
+    }"#;
+    
+    // Test parsing version 1 JSON.
+    // Ensure version field defaults to 1, and version 2 fields fallback to defaults via serde
+    let state: crate::persistence::LocalState = serde_json::from_str(raw_v1_json).expect("Failed to parse V1 JSON");
+    assert_eq!(state.version, 1);
+    assert_eq!(state.launch_on_startup, true);
+    assert_eq!(state.start_minimized, false);
+    assert_eq!(state.last_org_id, None);
+    assert_eq!(state.last_project_id, None);
+    
+    // Verify serialization of new LocalState sets version 2
+    let mut default_state = crate::persistence::LocalState::default();
+    default_state.version = 2;
+    default_state.launch_on_startup = true;
+    default_state.start_minimized = true;
+    default_state.last_org_id = Some(101);
+    default_state.last_project_id = Some(202);
+    
+    let serialized = serde_json::to_string(&default_state).expect("Failed to serialize state");
+    let deserialized: crate::persistence::LocalState = serde_json::from_str(&serialized).expect("Failed to deserialize state");
+    assert_eq!(deserialized.version, 2);
+    assert_eq!(deserialized.launch_on_startup, true);
+    assert_eq!(deserialized.start_minimized, true);
+    assert_eq!(deserialized.last_org_id, Some(101));
+    assert_eq!(deserialized.last_project_id, Some(202));
+}
+
+#[test]
+fn test_local_state_migration() {
+    // Write old version 1 config to a temp location
+    let temp_dir = std::env::temp_dir();
+    let temp_cache_file = temp_dir.join("local_cache.json");
+    
+    let raw_v1_json = r#"{
+        "last_update_date": "2026-07-02",
+        "last_user_id": "test-uuid-migration",
+        "auth_token": "token-migration",
+        "user_email": "migration@ubig.co",
+        "user_nickname": "Migration Tester",
+        "org_seconds": {}
+    }"#;
+    std::fs::write(&temp_cache_file, raw_v1_json).expect("Failed to write mock temp cache");
+    
+    // Create Mock PersistenceManager pointing to this temp folder
+    struct MockPersistence {
+        base_path: std::path::PathBuf,
+    }
+    impl MockPersistence {
+        fn load_state(&self, file_path: &std::path::Path) -> Option<crate::persistence::LocalState> {
+            if file_path.exists() {
+                if let Ok(json) = std::fs::read_to_string(file_path) {
+                    if let Ok(mut state) = serde_json::from_str::<crate::persistence::LocalState>(&json) {
+                        if state.version < 2 {
+                            state.version = 2;
+                            // Save it back
+                            let serialized = serde_json::to_string(&state).unwrap();
+                            let _ = std::fs::write(file_path, serialized);
+                        }
+                        return Some(state);
+                    }
+                }
+            }
+            None
+        }
+    }
+    
+    let mock = MockPersistence { base_path: temp_dir.clone() };
+    
+    // First load upgrades version to 2 and returns it.
+    let loaded = mock.load_state(&temp_cache_file).expect("Failed to load and migrate state");
+    assert_eq!(loaded.version, 2);
+    assert_eq!(loaded.launch_on_startup, true); // default
+    assert_eq!(loaded.start_minimized, false); // default
+    
+    // Check that it was saved back with version 2
+    let updated_json = std::fs::read_to_string(&temp_cache_file).unwrap();
+    let updated_state: crate::persistence::LocalState = serde_json::from_str(&updated_json).unwrap();
+    assert_eq!(updated_state.version, 2);
+    assert_eq!(updated_state.last_user_id.as_deref(), Some("test-uuid-migration"));
+    
+    let _ = std::fs::remove_file(temp_cache_file);
+}

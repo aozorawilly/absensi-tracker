@@ -12,8 +12,11 @@ pub struct ActivityCounter {
     pub combined_active_seconds: AtomicI32,
     pub tracked_seconds_since_sync: AtomicI32,
     pub idle_seconds: AtomicI32,
+    #[allow(dead_code)]
     pub last_kb_time: Mutex<chrono::DateTime<chrono::Local>>,
+    #[allow(dead_code)]
     pub last_mouse_time: Mutex<chrono::DateTime<chrono::Local>>,
+    #[allow(dead_code)]
     pub last_mouse_pos: Mutex<(i32, i32)>,
     pub is_tracking: std::sync::atomic::AtomicBool,
     pub last_window: Mutex<Option<String>>,

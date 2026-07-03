@@ -20,9 +20,10 @@ pub mod tests;
 #[derive(Debug, Clone)]
 pub enum TrackerEvent {
     KeyboardActive(u32),
-    MouseActive { clicks: u32, moves: u32 },
+    MouseActive { clicks: u32, #[allow(dead_code)] moves: u32 },
     WindowChanged { app: String, title: String },
     IdleUpdated(u32),
+    #[allow(dead_code)]
     ScreenshotTaken(Vec<u8>),
     URLChanged(String),
 }
@@ -172,6 +173,7 @@ impl TrackerManager {
         *self.health_thread.lock().unwrap() = Some(handle);
     }
 
+    #[allow(dead_code)]
     pub fn stop(&self) {
         if !self.is_running.swap(false, Ordering::SeqCst) {
             return;
@@ -188,38 +190,38 @@ impl TrackerManager {
         let mut active = self.active_plugins.lock().unwrap();
         active.clear();
 
-        let mut candidates: Vec<Arc<dyn TrackerPlugin>> = Vec::new();
+        let candidates: Vec<Arc<dyn TrackerPlugin>> = vec![
+            // Keyboard
+            Arc::new(keyboard::EvdevKeyboardTracker::new()),
+            Arc::new(keyboard::DeviceQueryKeyboardTracker::new()),
 
-        // Keyboard
-        candidates.push(Arc::new(keyboard::EvdevKeyboardTracker::new()));
-        candidates.push(Arc::new(keyboard::DeviceQueryKeyboardTracker::new()));
+            // Mouse
+            Arc::new(mouse::EvdevMouseTracker::new()),
+            Arc::new(mouse::DeviceQueryMouseTracker::new()),
 
-        // Mouse
-        candidates.push(Arc::new(mouse::EvdevMouseTracker::new()));
-        candidates.push(Arc::new(mouse::DeviceQueryMouseTracker::new()));
+            // Screenshots
+            Arc::new(screenshot::PortalScreenshotCapturer::new()),
+            Arc::new(screenshot::GnomeScreenshotCapturer::new()),
+            Arc::new(screenshot::CrateScreenshotCapturer::new()),
+            Arc::new(screenshot::GrimScreenshotCapturer::new()),
+            Arc::new(screenshot::GnomeScreenshotCliCapturer::new()),
+            Arc::new(screenshot::SpectacleScreenshotCapturer::new()),
+            Arc::new(screenshot::ScrotScreenshotCapturer::new()),
 
-        // Screenshots
-        candidates.push(Arc::new(screenshot::PortalScreenshotCapturer::new()));
-        candidates.push(Arc::new(screenshot::GnomeScreenshotCapturer::new()));
-        candidates.push(Arc::new(screenshot::CrateScreenshotCapturer::new()));
-        candidates.push(Arc::new(screenshot::GrimScreenshotCapturer::new()));
-        candidates.push(Arc::new(screenshot::GnomeScreenshotCliCapturer::new()));
-        candidates.push(Arc::new(screenshot::SpectacleScreenshotCapturer::new()));
-        candidates.push(Arc::new(screenshot::ScrotScreenshotCapturer::new()));
+            // Idle Detector
+            Arc::new(idle::MutterIdleTracker::new()),
+            Arc::new(idle::ScreenSaverIdleTracker::new()),
+            Arc::new(idle::EvdevSoftwareIdleTracker::new()),
+            Arc::new(idle::WindowsIdleTracker::new()),
 
-        // Idle Detector
-        candidates.push(Arc::new(idle::MutterIdleTracker::new()));
-        candidates.push(Arc::new(idle::ScreenSaverIdleTracker::new()));
-        candidates.push(Arc::new(idle::EvdevSoftwareIdleTracker::new()));
-        candidates.push(Arc::new(idle::WindowsIdleTracker::new()));
+            // Active Window
+            Arc::new(active_window::X11ActiveWindowTracker::new()),
+            Arc::new(active_window::WindowsActiveWindowTracker::new()),
+            Arc::new(active_window::WaylandCompositorActiveWindowTracker::new()),
 
-        // Active Window
-        candidates.push(Arc::new(active_window::X11ActiveWindowTracker::new()));
-        candidates.push(Arc::new(active_window::WindowsActiveWindowTracker::new()));
-        candidates.push(Arc::new(active_window::WaylandCompositorActiveWindowTracker::new()));
-
-        // Browser
-        candidates.push(Arc::new(browser::BrowserUrlTracker::new(ext_state)));
+            // Browser
+            Arc::new(browser::BrowserUrlTracker::new(ext_state)),
+        ];
 
         let kb = select_best_plugin(&candidates, "keyboard", caps);
         let ms = select_best_plugin(&candidates, "mouse", caps);
@@ -262,7 +264,7 @@ fn select_best_plugin(
         .cloned()
         .collect();
 
-    matching.sort_by(|a, b| b.priority(caps).cmp(&a.priority(caps)));
+    matching.sort_by_key(|b| std::cmp::Reverse(b.priority(caps)));
     matching.into_iter().next()
 }
 

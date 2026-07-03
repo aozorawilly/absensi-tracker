@@ -3,6 +3,7 @@ use crate::tracker::permissions::SystemCapabilities;
 use tokio::sync::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use crate::logging::log_event;
 use device_query::{DeviceQuery, DeviceState};
 
@@ -33,7 +34,7 @@ impl TrackerPlugin for EvdevKeyboardTracker {
         caps.session == "wayland" && caps.evdev_permission
     }
 
-    fn start(&self, tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
+    fn start(&self, _tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }

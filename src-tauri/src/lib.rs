@@ -42,12 +42,18 @@ async fn login(
             *auth_token = Some(token.to_string());
         }
 
+        let refresh_token = result.get("refresh_token").and_then(|r| r.as_str());
+        let expires_in = result.get("expires_in").and_then(|e| e.as_i64()).unwrap_or(3600);
+        let expires_at = chrono::Utc::now().timestamp() + expires_in;
+
         // Save to persistence
         {
             let p_lock = state.persistence.lock().await;
             if let Some(pm) = p_lock.as_ref() {
                 let mut ls = pm.load_state().unwrap_or_default();
                 ls.auth_token = Some(token.to_string());
+                ls.refresh_token = refresh_token.map(|r| r.to_string());
+                ls.token_expires_at = Some(expires_at);
                 ls.last_user_id = Some(user_id.to_string());
                 ls.user_email = Some(email.clone());
                 ls.user_nickname = Some(nickname.to_string());
@@ -65,36 +71,140 @@ async fn login(
     Ok(result)
 }
 
-#[tauri::command]
-async fn get_session(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
-    let p_lock = state.persistence.lock().await;
-    if let Some(pm) = p_lock.as_ref() {
-        if let Some(ls) = pm.load_state() {
-            if let Some(token) = ls.auth_token {
-                // Initialize session in memory
-                {
-                    let mut auth_token = state.auth_token.lock().await;
-                    *auth_token = Some(token.clone());
+async fn get_valid_token_or_refresh(state: &AppState) -> Result<String, String> {
+    // 1. Check in-memory token and its expiry
+    let mut auth_guard = state.auth_token.lock().await;
+    
+    // Read LocalState
+    let (refresh_token, expires_at) = {
+        let p_lock = state.persistence.lock().await;
+        if let Some(pm) = p_lock.as_ref() {
+            if let Some(ls) = pm.load_state() {
+                (ls.refresh_token, ls.token_expires_at)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    };
+
+    let now = chrono::Utc::now().timestamp();
+    let is_expired = match expires_at {
+        Some(exp) => now >= (exp - 300), // Refresh if within 5 minutes of expiry
+        None => true,
+    };
+
+    if !is_expired {
+        if let Some(tok) = auth_guard.as_ref() {
+            return Ok(tok.clone());
+        }
+    }
+
+    // If network is offline, we cannot refresh. Fall back to existing cached token to allow offline tracking.
+    if !state.supabase.is_network_available() {
+        if let Some(tok) = auth_guard.as_ref() {
+            return Ok(tok.clone());
+        }
+        let p_lock = state.persistence.lock().await;
+        if let Some(pm) = p_lock.as_ref() {
+            if let Some(ls) = pm.load_state() {
+                if let Some(tok) = ls.auth_token {
+                    *auth_guard = Some(tok.clone());
+                    return Ok(tok);
                 }
-                if let Some(uid) = ls.last_user_id {
-                    let mut user_id_lock = state.user_id.lock().await;
-                    *user_id_lock = Some(uid);
+            }
+        }
+        return Err("Offline and no cached auth token".to_string());
+    }
+
+    // 2. Attempt refresh if online
+    if let Some(ref_tok) = refresh_token {
+        log_event("Token expired or expiring soon, attempting refresh...");
+        match state.supabase.refresh_session(&ref_tok).await {
+            Ok(result) => {
+                if let Some(new_access) = result.get("access_token").and_then(|t| t.as_str()) {
+                    let new_refresh = result.get("refresh_token").and_then(|r| r.as_str());
+                    let expires_in = result.get("expires_in").and_then(|e| e.as_i64()).unwrap_or(3600);
+                    let new_expires_at = chrono::Utc::now().timestamp() + expires_in;
+
+                    // Update memory
+                    *auth_guard = Some(new_access.to_string());
+                    
+                    // Update persistence
+                    let p_lock = state.persistence.lock().await;
+                    if let Some(pm) = p_lock.as_ref() {
+                        let mut ls = pm.load_state().unwrap_or_default();
+                        ls.auth_token = Some(new_access.to_string());
+                        ls.refresh_token = new_refresh.map(|r| r.to_string());
+                        ls.token_expires_at = Some(new_expires_at);
+                        pm.save_state(&ls);
+                    }
+                    
+                    log_event("Session refreshed successfully.");
+                    return Ok(new_access.to_string());
+                } else {
+                    return Err("Refresh returned invalid response".to_string());
                 }
-                
-                return Ok(serde_json::json!({
-                    "authenticated": true,
-                    "user": {
-                        "email": ls.user_email.unwrap_or_default(),
-                        "user_metadata": {
-                            "full_name": ls.user_nickname.clone().unwrap_or_default()
-                        }
-                    },
-                    "nickname": ls.user_nickname.unwrap_or_default()
-                }));
+            }
+            Err(e) => {
+                log_event(&format!("Failed to refresh token: {}", e));
+                // If refresh fails but we have a token, fall back to allow offline usage
+                if let Some(tok) = auth_guard.as_ref() {
+                    return Ok(tok.clone());
+                }
+                return Err(format!("Auth expired and refresh failed: {}", e));
             }
         }
     }
-    Ok(serde_json::json!({ "authenticated": false }))
+
+    Err("No cached session or refresh token available".to_string())
+}
+
+#[tauri::command]
+async fn get_session(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    match get_valid_token_or_refresh(state.inner()).await {
+        Ok(_) => {
+            let p_lock = state.persistence.lock().await;
+            if let Some(pm) = p_lock.as_ref() {
+                if let Some(ls) = pm.load_state() {
+                    return Ok(serde_json::json!({
+                        "authenticated": true,
+                        "user": {
+                            "email": ls.user_email.unwrap_or_default(),
+                            "user_metadata": {
+                                "full_name": ls.user_nickname.clone().unwrap_or_default()
+                            }
+                        },
+                        "nickname": ls.user_nickname.unwrap_or_default()
+                    }));
+                }
+            }
+            Ok(serde_json::json!({ "authenticated": false }))
+        }
+        Err(e) => {
+            log_event(&format!("get_session auto-login refresh failed, checking cached token: {}", e));
+            // As a ultimate fallback, check if we still have local user details for offline mode
+            let p_lock = state.persistence.lock().await;
+            if let Some(pm) = p_lock.as_ref() {
+                if let Some(ls) = pm.load_state() {
+                    if ls.auth_token.is_some() {
+                        return Ok(serde_json::json!({
+                            "authenticated": true,
+                            "user": {
+                                "email": ls.user_email.unwrap_or_default(),
+                                "user_metadata": {
+                                    "full_name": ls.user_nickname.clone().unwrap_or_default()
+                                }
+                            },
+                            "nickname": ls.user_nickname.unwrap_or_default()
+                        }));
+                    }
+                }
+            }
+            Ok(serde_json::json!({ "authenticated": false }))
+        }
+    }
 }
 
 #[tauri::command]
@@ -172,6 +282,14 @@ async fn save_local_timer_state(state: &Arc<AppState>) {
         if org_id != 0 {
             ls.org_seconds.insert(org_id, seconds);
         }
+        
+        ls.is_tracking_running = state.is_tracking.load(std::sync::atomic::Ordering::SeqCst);
+        ls.timer_last_updated = Some(chrono::Utc::now().timestamp());
+        ls.active_org_id = if org_id != 0 { Some(org_id) } else { None };
+        
+        let pid = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
+        ls.active_project_id = if pid != 0 { Some(pid) } else { None };
+
         pm.save_state(&ls);
     }
 }
@@ -206,10 +324,7 @@ async fn take_screenshot(blur_factor: Option<u32>) -> Result<Vec<Vec<u8>>, Strin
 
 #[tauri::command]
 async fn get_organizations(state: State<'_, Arc<AppState>>) -> Result<Vec<Organization>, String> {
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
+    let token = get_valid_token_or_refresh(state.inner()).await?;
     let user_id = {
         let guard = state.user_id.lock().await;
         guard.clone().ok_or("Not authenticated")?
@@ -234,17 +349,12 @@ async fn get_org_seconds(
     member_id: Option<i64>,
     state: State<'_, Arc<AppState>>
 ) -> Result<i32, String> {
-    // FIX: Ambil value token & user_id dalam scope super pendek
-    let credentials = {
-        let token_guard = state.auth_token.lock().await;
+    let token = get_valid_token_or_refresh(state.inner()).await?;
+    let user_id = {
         let user_id_guard = state.user_id.lock().await;
-        match (token_guard.as_ref(), user_id_guard.as_ref()) {
-            (Some(t), Some(u)) => Some((t.clone(), u.clone())),
-            _ => None,
-        }
+        user_id_guard.clone().ok_or("Not authenticated")?
     };
 
-    let (token, user_id) = credentials.ok_or("Not authenticated")?;
     let member_id = member_id.unwrap_or_else(|| state.member_id.load(std::sync::atomic::Ordering::SeqCst));
     Ok(get_org_seconds_with_local_fallback(&state, &token, &user_id, member_id, org_id).await)
 }
@@ -255,18 +365,8 @@ async fn get_project_seconds(
     member_id: Option<i64>,
     state: State<'_, Arc<AppState>>
 ) -> Result<i32, String> {
-    let credentials = {
-        let token_guard = state.auth_token.lock().await;
-        let user_id_guard = state.user_id.lock().await;
-        match (token_guard.as_ref(), user_id_guard.as_ref()) {
-            (Some(t), Some(u)) => Some((t.clone(), u.clone())),
-            _ => None,
-        }
-    };
-
-    let (token, _user_id) = credentials.ok_or("Not authenticated")?;
+    let token = get_valid_token_or_refresh(state.inner()).await?;
     let member_id = member_id.unwrap_or_else(|| state.member_id.load(Ordering::SeqCst));
-    let _org_id = state.organization_id.load(Ordering::SeqCst);
     
     // Remote stats
     let remote_seconds = state.supabase.get_project_stats(&token, member_id, project_id).await.unwrap_or(0);
@@ -283,10 +383,7 @@ async fn get_projects(
     member_id: Option<i64>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<Project>, String> {
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
+    let token = get_valid_token_or_refresh(state.inner()).await?;
     let member_id = member_id.unwrap_or_else(|| state.member_id.load(std::sync::atomic::Ordering::SeqCst));
     state.supabase.get_projects_for_member(&token, member_id, org_id).await
 }
@@ -296,10 +393,7 @@ async fn get_tasks(
     project_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<TaskModel>, String> {
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
+    let token = get_valid_token_or_refresh(state.inner()).await?;
     let user_id = {
         let guard = state.user_id.lock().await;
         guard.clone().ok_or("Not authenticated")?
@@ -334,10 +428,7 @@ async fn create_task(
     project_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<TaskModel, String> {
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
+    let token = get_valid_token_or_refresh(state.inner()).await?;
     let user_id = {
         let guard = state.user_id.lock().await;
         guard.clone().ok_or("Not authenticated")?
@@ -351,10 +442,7 @@ async fn update_task(
     name: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
+    let token = get_valid_token_or_refresh(state.inner()).await?;
     state.supabase.update_task(&token, task_id, &name).await
 }
 
@@ -363,10 +451,7 @@ async fn delete_task(
     task_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
+    let token = get_valid_token_or_refresh(state.inner()).await?;
     state.supabase.delete_task(&token, task_id).await
 }
 
@@ -444,10 +529,7 @@ async fn set_active_org(
     );
 
     // FIX: Token dan User ID disalin cepat, Lock langsung hancur di sini
-    let token = {
-        let guard = state.auth_token.lock().await;
-        guard.clone().ok_or("Not authenticated")?
-    };
+    let token = get_valid_token_or_refresh(state.inner()).await?;
     let user_id = {
         let guard = state.user_id.lock().await;
         guard.clone().ok_or("No user ID")?
@@ -478,15 +560,127 @@ async fn set_active_org(
 }
 
 #[tauri::command]
-fn quit_app(handle: tauri::AppHandle) {
+async fn quit_app(state: State<'_, Arc<AppState>>, handle: tauri::AppHandle) -> Result<(), String> {
     log_event("Application quitting via menu...");
+    save_local_timer_state(state.inner()).await;
     handle.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_minimize_to_tray(state: State<'_, Arc<AppState>>) -> bool {
+    state.minimize_to_tray.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[tauri::command]
 fn set_minimize_to_tray(enable: bool, state: State<'_, Arc<AppState>>) {
     state.minimize_to_tray.store(enable, std::sync::atomic::Ordering::SeqCst);
     log_event(&format!("Minimize to tray set to: {}", enable));
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+pub struct LastSelectedInfo {
+    #[serde(rename = "orgId")]
+    pub org_id: Option<i64>,
+    #[serde(rename = "orgName")]
+    pub org_name: Option<String>,
+    #[serde(rename = "projectId")]
+    pub project_id: Option<i64>,
+    #[serde(rename = "projectName")]
+    pub project_name: Option<String>,
+}
+
+#[tauri::command]
+async fn get_last_selected(state: State<'_, Arc<AppState>>) -> Result<Option<LastSelectedInfo>, String> {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        if let Some(ls) = pm.load_state() {
+            if ls.last_org_id.is_some() || ls.last_project_id.is_some() {
+                return Ok(Some(LastSelectedInfo {
+                    org_id: ls.last_org_id,
+                    org_name: ls.last_org_name,
+                    project_id: ls.last_project_id,
+                    project_name: ls.last_project_name,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+async fn set_last_selected(
+    org_id: Option<i64>,
+    org_name: Option<String>,
+    project_id: Option<i64>,
+    project_name: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        let mut ls = pm.load_state().unwrap_or_default();
+        ls.last_org_id = org_id;
+        ls.last_org_name = org_name;
+        ls.last_project_id = project_id;
+        ls.last_project_name = project_name;
+        pm.save_state(&ls);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_start_minimized(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        if let Some(ls) = pm.load_state() {
+            return Ok(ls.start_minimized);
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+async fn set_start_minimized(enable: bool, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        let mut ls = pm.load_state().unwrap_or_default();
+        ls.start_minimized = enable;
+        pm.save_state(&ls);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_launch_on_startup(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        if let Some(ls) = pm.load_state() {
+            return Ok(ls.launch_on_startup);
+        }
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+async fn set_launch_on_startup(
+    enable: bool,
+    state: State<'_, Arc<AppState>>,
+    handle: tauri::AppHandle,
+) -> Result<(), String> {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        let mut ls = pm.load_state().unwrap_or_default();
+        ls.launch_on_startup = enable;
+        pm.save_state(&ls);
+    }
+    use tauri_plugin_autostart::ManagerExt;
+    let autostart_manager = handle.autolaunch();
+    if enable {
+        let _ = autostart_manager.enable();
+    } else {
+        let _ = autostart_manager.disable();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -632,10 +826,10 @@ async fn flush_offline_queue(state: Arc<AppState>, token: String) {
         if !queue.activities.is_empty() {
             let mut successful_indices = Vec::new();
             for (i, act) in queue.activities.iter().enumerate() {
-                if let Ok(_) = state.supabase.upsert_activity_rpc(
+                if state.supabase.upsert_activity_rpc(
                     &token, act.organization_member_id, act.project_id, &act.time_slot, 
                     act.duration_seconds, act.keyboard_seconds, act.mouse_seconds, 0, 0
-                ).await {
+                ).await.is_ok() {
                     successful_indices.push(i);
                 } else {
                     // Stop on first error for this category to preserve order if needed
@@ -657,14 +851,14 @@ async fn flush_offline_queue(state: Arc<AppState>, token: String) {
             for (i, batch) in queue.usage_batches.iter().enumerate() {
                 let mut batch_success = true;
                 for app in &batch.app_usage {
-                    if let Err(_) = state.supabase.upsert_app_usage_rpc(&token, member_id, app.project_id, &app.app_name, app.time_spent_seconds, app.sessions_added, &batch.recorded_at).await {
+                    if state.supabase.upsert_app_usage_rpc(&token, member_id, app.project_id, &app.app_name, app.time_spent_seconds, app.sessions_added, &batch.recorded_at).await.is_err() {
                         batch_success = false;
                         break;
                     }
                 }
                 if batch_success {
                     for url in &batch.url_usage {
-                        if let Err(_) = state.supabase.upsert_url_usage_rpc(&token, member_id, url.project_id, &url.domain, &url.title, &url.url, url.time_spent_seconds, &batch.recorded_at).await {
+                        if state.supabase.upsert_url_usage_rpc(&token, member_id, url.project_id, &url.domain, &url.title, &url.url, url.time_spent_seconds, &batch.recorded_at).await.is_err() {
                             batch_success = false;
                             break;
                         }
@@ -694,7 +888,7 @@ async fn flush_offline_queue(state: Arc<AppState>, token: String) {
                         let mut meta = shot.metadata.clone();
                         meta.full_url = url.clone();
                         meta.thumb_url = url;
-                        if let Ok(_) = state.supabase.register_screenshot(&token, meta).await {
+                        if state.supabase.register_screenshot(&token, meta).await.is_ok() {
                             successful_indices.push(i);
                         } else {
                             break;
@@ -997,51 +1191,81 @@ async fn perform_sync_with_context(
     }
 
     // FIX: Scope Token & User ID super pendek agar tidak mengunci loop sync
-    let credentials = {
-        let token_guard = state.auth_token.lock().await;
-        let user_id_guard = state.user_id.lock().await;
-        match (token_guard.as_ref(), user_id_guard.as_ref()) {
-            (Some(t), Some(u)) => Some((t.clone(), u.clone())),
-            _ => None,
+    let token = match get_valid_token_or_refresh(state).await {
+        Ok(t) => t,
+        Err(e) => {
+            log_event(&format!("Background sync failed to get valid token: {}", e));
+            return;
+        }
+    };
+    let user_id = {
+        let guard = state.user_id.lock().await;
+        match guard.as_ref() {
+            Some(uid) => uid.clone(),
+            None => return,
         }
     };
 
-    if let Some((token, user_id)) = credentials {
-        let member_id = override_member_id.unwrap_or_else(|| state.member_id.load(std::sync::atomic::Ordering::SeqCst));
-        if member_id == 0 { return; }
+    let member_id = override_member_id.unwrap_or_else(|| state.member_id.load(std::sync::atomic::Ordering::SeqCst));
+    if member_id == 0 { return; }
 
-        let is_tracking = state.is_tracking.load(std::sync::atomic::Ordering::SeqCst);
-        let p_opt = match override_project_id {
-            Some(p) => p,
-            None => {
-                let pid = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
-                if pid != 0 { Some(pid) } else { None }
-            }
+    let is_tracking = state.is_tracking.load(std::sync::atomic::Ordering::SeqCst);
+    let p_opt = match override_project_id {
+        Some(p) => p,
+        None => {
+            let pid = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
+            if pid != 0 { Some(pid) } else { None }
+        }
+    };
+
+    // 1. Sync metrics to server (Delta sync)
+    if is_tracking || counter.keys_count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        sync_internal(state, counter, &token, member_id, p_opt, now_utc, &user_id).await;
+    }
+
+    // 2. Snap to Server (Reverse sync) - ensures desktop matches web
+    if state.supabase.is_network_available() {
+        // STEP A: Flush old offline data FIRST so the server has everything before we read
+        flush_offline_queue(state.clone(), token.to_string()).await;
+
+        // STEP B: Now read the settled, authoritative total from the server
+        let org_id = state.organization_id.load(std::sync::atomic::Ordering::SeqCst);
+        let server_total = if let Some(pid) = p_opt {
+            state.supabase.get_project_stats(&token, member_id, pid).await.ok()
+        } else if org_id != 0 {
+            state.supabase.get_org_stats(&token, member_id, org_id).await.ok()
+        } else {
+            None
         };
 
-        // 1. Sync metrics to server (Delta sync)
-        if is_tracking || counter.keys_count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            sync_internal(state, counter, &token, member_id, p_opt, now_utc, &user_id).await;
-        }
-
-        // 2. Snap to Server (Reverse sync) - ensures desktop matches web
-        if state.supabase.is_network_available() {
-            // STEP A: Flush old offline data FIRST so the server has everything before we read
-            flush_offline_queue(state.clone(), token.to_string()).await;
-
-            // STEP B: Now read the settled, authoritative total from the server
-            let org_id = state.organization_id.load(std::sync::atomic::Ordering::SeqCst);
-            let server_total = if let Some(pid) = p_opt {
-                state.supabase.get_project_stats(&token, member_id, pid).await.ok()
-            } else if org_id != 0 {
-                state.supabase.get_org_stats(&token, member_id, org_id).await.ok()
-            } else {
-                None
+        if let Some(total) = server_total {
+            let current = state.timer_seconds.load(std::sync::atomic::Ordering::SeqCst);
+            
+            let queue_is_empty = {
+                let p_lock = state.persistence.lock().await;
+                if let Some(pm) = p_lock.as_ref() {
+                    let q = pm.load_queue();
+                    q.screenshots.is_empty() && q.activities.is_empty() && q.usage_batches.is_empty()
+                } else {
+                    true
+                }
             };
 
-            if let Some(total) = server_total {
-                state.timer_seconds.store(total, std::sync::atomic::Ordering::SeqCst);
-                log_event(&format!("Timer snapped to server: {}s", total));
+            // Safe Snapping Logic:
+            // If tracking is active OR we have unsynced queue items, only snap if server has a GREATER total.
+            // If tracking is paused AND queue is clean, we snap unconditionally (so web dashboard deletions sync).
+            if is_tracking || !queue_is_empty {
+                if total > current {
+                    state.timer_seconds.store(total, std::sync::atomic::Ordering::SeqCst);
+                    save_local_timer_state(state).await;
+                    log_event(&format!("Timer snapped to larger server total: {}s (was {}s)", total, current));
+                }
+            } else {
+                if total != current {
+                    state.timer_seconds.store(total, std::sync::atomic::Ordering::SeqCst);
+                    save_local_timer_state(state).await;
+                    log_event(&format!("Timer snapped to authoritative server total: {}s (was {}s)", total, current));
+                }
             }
         }
     }
@@ -1180,7 +1404,38 @@ async fn start_screenshot_loop(state: Arc<AppState>) {
                                                 let _ = state.supabase.register_screenshot(&token, ss_record).await;
                                                 log_event(&format!("Screenshot {} uploaded and registered.", i+1));
                                             },
-                                            Err(e) => log_event(&format!("Screenshot {} upload failed: {}", i+1, e)),
+                                            Err(e) => {
+                                                log_event(&format!("Screenshot {} upload failed, caching offline: {}", i+1, e));
+                                                if let Some(pm) = state.persistence.lock().await.as_ref() {
+                                                    let project_id_val = state.project_id.load(std::sync::atomic::Ordering::SeqCst);
+                                                    let p_opt = if project_id_val != 0 { Some(project_id_val) } else { None };
+                                                    let task_id_val = state.task_id.load(std::sync::atomic::Ordering::SeqCst);
+                                                    let t_opt = if task_id_val != 0 { Some(task_id_val) } else { None };
+                                                    
+                                                    let now_utc = chrono::Utc::now();
+                                                    let slot_minute = (now_utc.minute() / 10) * 10;
+                                                    let slot_str = now_utc.with_minute(slot_minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap().to_rfc3339();
+
+                                                    let offline_shot = crate::persistence::OfflineScreenshot {
+                                                        base_name: format!("offline_ss_{}_{}.jpg", member_id, now_utc.timestamp()),
+                                                        data: data.clone(),
+                                                        metadata: crate::models::ScreenshotRecord {
+                                                            id: None,
+                                                            organization_member_id: member_id,
+                                                            project_id: p_opt,
+                                                            task_id: t_opt,
+                                                            activity_id: None,
+                                                            screenshot_date: now_utc.format("%Y-%m-%d").to_string(),
+                                                            time_slot: slot_str,
+                                                            recorded_at: now_utc.to_rfc3339(),
+                                                            full_url: String::new(),
+                                                            thumb_url: String::new(),
+                                                            screen_number: i as i32 + 1,
+                                                        },
+                                                    };
+                                                    pm.add_screenshot(offline_shot);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1242,10 +1497,15 @@ pub fn run() {
 
     let gitlab_token = std::env::var("GITLAB_TOKEN").unwrap_or_default();
 
-    tauri::Builder::default()
+    let app_state_setup = app_state.clone();
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
         .plugin(
             tauri_plugin_updater::Builder::new()
                 .header("Private-Token", gitlab_token)
@@ -1256,40 +1516,67 @@ pub fn run() {
         .manage(counter.clone())
         .manage(extension_state)
         .setup(move |app| {
-            init_logger(&app.handle());
-            app_state.minimize_to_tray.store(true, std::sync::atomic::Ordering::SeqCst);
+            init_logger(app.handle());
+            app_state_setup.minimize_to_tray.store(true, std::sync::atomic::Ordering::SeqCst);
             // Start background heartbeat INSIDE setup (inside Tokio runtime)
             supabase_client.clone().start_heartbeat();
-            let pm = PersistenceManager::new(&app.handle());
-            if let Some(_ls) = pm.load_state() {
-                // Don't restore a global timer from just anything at startup anymore.
-                // It will be loaded per-org when an org is selected/switched.
+
+            let pm = PersistenceManager::new(app.handle());
+            if let Some(ls) = pm.load_state() {
+                use tauri_plugin_autostart::ManagerExt;
+                let autostart_manager = app.handle().autolaunch();
+                let is_enabled = autostart_manager.is_enabled().unwrap_or(false);
+                if ls.launch_on_startup && !is_enabled {
+                    let _ = autostart_manager.enable();
+                } else if !ls.launch_on_startup && is_enabled {
+                    let _ = autostart_manager.disable();
+                }
+            } else {
+                use tauri_plugin_autostart::ManagerExt;
+                let autostart_manager = app.handle().autolaunch();
+                let _ = autostart_manager.enable();
             }
-            
+
             {
-                let mut p_lock = app_state.persistence.blocking_lock();
+                let mut p_lock = app_state_setup.persistence.blocking_lock();
                 *p_lock = Some(pm);
             }
 
-            let sync_state = app_state.clone();
+            let sync_state = app_state_setup.clone();
             let sync_counter = counter.clone();
             let sync_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 start_sync_loop(sync_state, sync_counter, sync_handle).await;
             });
 
-            let ss_state = app_state.clone();
+            let ss_state = app_state_setup.clone();
             tauri::async_runtime::spawn(async move {
                 start_screenshot_loop(ss_state).await;
             });
 
+            let args: Vec<String> = std::env::args().collect();
+            let is_autostart = args.iter().any(|arg| arg == "--minimized");
+            let start_minimized = if is_autostart {
+                let pm2 = PersistenceManager::new(app.handle());
+                pm2.load_state().map(|s| s.start_minimized).unwrap_or(false)
+            } else {
+                false
+            };
+
             let window = app.get_webview_window("main")
                 .expect("CRITICAL: Main window label 'main' not found in config.");
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-            let window_clone = window.clone();
-            let app_state_close = app_state.clone();
+
+            if start_minimized {
+                let _ = window.hide();
+                log_event("Application started minimized to tray.");
+            } else {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+                log_event("Application window shown at startup.");
+            }
+             let window_clone = window.clone();
+            let app_state_close = app_state_setup.clone();
             window.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     let min_to_tray = app_state_close.minimize_to_tray.load(std::sync::atomic::Ordering::SeqCst);
@@ -1301,6 +1588,7 @@ pub fn run() {
                     } else {
                         api.prevent_close();
                         let window_inner = window_clone.clone();
+                        let app_state_inner = app_state_close.clone();
                         tauri::async_runtime::spawn(async move {
                             use tauri_plugin_dialog::DialogExt;
                             window_inner.dialog().message("Apakah Anda yakin ingin keluar dari Absensi Tracker?")
@@ -1308,6 +1596,7 @@ pub fn run() {
                                 .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("Ya".to_string(), "Tidak".to_string()))
                                 .show(move |confirmed| {
                                     if confirmed {
+                                        tauri::async_runtime::block_on(save_local_timer_state(&app_state_inner));
                                         window_inner.app_handle().exit(0);
                                     }
                                 });
@@ -1328,9 +1617,11 @@ pub fn run() {
                     .expect("CRITICAL: No default window icon found."))
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "quit" => {
                         log_event("Application quitting via tray menu...");
+                        let state = app.state::<Arc<AppState>>();
+                        tauri::async_runtime::block_on(save_local_timer_state(&state));
                         app.exit(0);
                     }
                     "show" => {
@@ -1387,8 +1678,23 @@ pub fn run() {
             update_task,
             delete_task,
             get_session_type,
-            get_diagnostics
+            get_diagnostics,
+            get_last_selected,
+            get_minimize_to_tray,
+            set_last_selected,
+            get_start_minimized,
+            set_start_minimized,
+            get_launch_on_startup,
+            set_launch_on_startup
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    let app_state_exit = app_state;
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            log_event("Exit requested. Saving timer state...");
+            tauri::async_runtime::block_on(save_local_timer_state(&app_state_exit));
+        }
+    });
 }

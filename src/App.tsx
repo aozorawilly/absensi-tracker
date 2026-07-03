@@ -21,6 +21,7 @@ function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
   const [userNickname, setUserNickname] = useState("");
   const [recentProjects, setRecentProjects] = useState<any[]>([]);
+  const [isOnline, setIsOnline] = useState(navigator.onLine);
 
   // Stats state
   const [secondsElapsed, setSecondsElapsed] = useState(0);
@@ -34,6 +35,10 @@ function App() {
 
   const [showWaylandModal, setShowWaylandModal] = useState<boolean>(false);
   const [neverShowWayland, setNeverShowWayland] = useState<boolean>(false);
+
+  const [activePrefTab, setActivePrefTab] = useState<"general" | "data" | "automations" | "network" | "about">("general");
+  const [launchOnStartup, setLaunchOnStartup] = useState(true);
+  const [startMinimized, setStartMinimized] = useState(false);
 
   const timerRef = useRef<number | null>(null);
   const orgSwitchSeqRef = useRef(0);
@@ -130,6 +135,24 @@ function App() {
   }, [isAuthenticated]);
 
   useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      if (isAuthenticated) {
+        fetchOrganizations();
+      }
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [isAuthenticated]);
+
+  useEffect(() => {
     const unlistenPrompt = listen<number>("show-idle-prompt", (event) => {
       setIdleMins(event.payload);
       setShowIdleModal(true);
@@ -166,9 +189,42 @@ function App() {
     try {
       const data: any[] = await invoke("get_organizations");
       setOrganizations(data);
+
+      const lastSelected: any = await invoke("get_last_selected");
+      if (lastSelected && lastSelected.orgId && lastSelected.projectId) {
+        const orgExists = data.some(o => o.id === lastSelected.orgId);
+        if (orgExists) {
+          handleOrgChange(lastSelected.orgId, lastSelected.projectId, data);
+        }
+      }
     } catch (err) {
       console.error("Failed to fetch orgs:", err);
-      setOrganizations([]);
+      // Offline fallback: Use the last selected org/project so the UI doesn't look empty!
+      try {
+        const lastSelected: any = await invoke("get_last_selected");
+        if (lastSelected && lastSelected.orgId) {
+          setOrganizations([{
+            id: lastSelected.orgId,
+            organization: {
+              id: lastSelected.orgId,
+              name: lastSelected.orgName || "Cached Organization"
+            },
+            member_id: 0,
+            memberId: 0
+          }]);
+          setSelectedOrgId(lastSelected.orgId);
+          if (lastSelected.projectId) {
+            setProjects([{
+              id: lastSelected.projectId,
+              name: lastSelected.projectName || "Cached Project",
+              total_seconds: 0
+            }]);
+            setSelectedProjectId(lastSelected.projectId);
+          }
+        }
+      } catch (fallbackErr) {
+        console.error("Offline fallback failed:", fallbackErr);
+      }
     }
   };
 
@@ -211,7 +267,7 @@ function App() {
       console.error("Failed to fetch tasks:", err);
     }
   };
-  const handleOrgChange = async (orgId: number, targetProjectId?: number) => {
+  const handleOrgChange = async (orgId: number, targetProjectId?: number, orgsList?: any[]) => {
     if (isTracking) return;
     const switchSeq = orgSwitchSeqRef.current + 1;
     orgSwitchSeqRef.current = switchSeq;
@@ -226,7 +282,8 @@ function App() {
 
     try {
       await invoke("write_log", { message: `Switching to org ${orgId} (Instant Mode)...` });
-      const selectedOrg = organizations.find((org) => org.id === orgId);
+      const currentOrgs = orgsList || organizations;
+      const selectedOrg = currentOrgs.find((org) => org.id === orgId);
       const memberId = selectedOrg?.member_id ?? selectedOrg?.memberId ?? null;
 
       // START background switch - do NOT await here to keep UI snappy
@@ -243,9 +300,18 @@ function App() {
       if (orgSwitchSeqRef.current !== switchSeq) return;
 
       if (loadedProjects.length > 0) {
-        const nextProjectId = targetProjectId || loadedProjects[0].id;
+        const isProjectValid = targetProjectId && loadedProjects.some(p => p.id === targetProjectId);
+        const nextProjectId = isProjectValid ? targetProjectId! : loadedProjects[0].id;
         setSelectedProjectId(nextProjectId);
         fetchTasks(nextProjectId, switchSeq);
+
+        const projectObj = loadedProjects.find(p => p.id === nextProjectId);
+        invoke("set_last_selected", {
+          orgId: orgId,
+          orgName: selectedOrg?.name || "",
+          projectId: nextProjectId,
+          projectName: projectObj?.name || "",
+        }).catch(err => console.error("Failed to save selection:", err));
       }
 
       // Finalize switch and get precise sync numbers in background
@@ -284,6 +350,13 @@ function App() {
         const filtered = prev.filter(p => p.id !== id);
         return [newItem, ...filtered].slice(0, 3);
       });
+      // Save last selected
+      invoke("set_last_selected", {
+        orgId: selectedOrgId,
+        orgName: org.name,
+        projectId: id,
+        projectName: project.name,
+      }).catch(err => console.error("Failed to save selected project:", err));
     }
   };
 
@@ -362,9 +435,28 @@ function App() {
     await invoke("quit_app");
   };
 
-  const handlePreferencesToggle = async (val: boolean) => {
-    setMinToTray(val);
-    await invoke("set_minimize_to_tray", { enable: val });
+  useEffect(() => {
+    if (showPreferences) {
+      invoke("get_launch_on_startup")
+        .then((val: any) => setLaunchOnStartup(val))
+        .catch(err => console.error(err));
+      invoke("get_start_minimized")
+        .then((val: any) => setStartMinimized(val))
+        .catch(err => console.error(err));
+      invoke("get_minimize_to_tray")
+        .then((val: any) => setMinToTray(val))
+        .catch(err => console.error(err));
+    }
+  }, [showPreferences]);
+
+  const handleLaunchOnStartupToggle = async (val: boolean) => {
+    setLaunchOnStartup(val);
+    await invoke("set_launch_on_startup", { enable: val });
+  };
+
+  const handleStartMinimizedToggle = async (val: boolean) => {
+    setStartMinimized(val);
+    await invoke("set_start_minimized", { enable: val });
   };
 
   const handleIdleAction = async (result: "keep" | "discard" | "stop") => {
@@ -507,29 +599,176 @@ function App() {
           background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000
         }}>
           <div className="modal-content" style={{
-            background: 'white', padding: '30px', borderRadius: '8px', width: '400px'
+            background: 'white', padding: '0', borderRadius: '8px', width: '550px', display: 'flex', flexDirection: 'column', overflow: 'hidden'
           }}>
-            <h2 style={{ color: '#333', marginBottom: '20px', textAlign: 'center' }}>Preferences</h2>
-            <div style={{ marginBottom: '25px', display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <input
-                type="checkbox"
-                id="minToTray"
-                checked={minToTray}
-                onChange={(e) => handlePreferencesToggle(e.target.checked)}
-              />
-              <label htmlFor="minToTray" style={{ fontSize: '14px', color: '#444', cursor: 'pointer' }}>
-                Minimize to Tray on Close
-              </label>
+            {/* Modal Header */}
+            <div style={{ padding: '20px 24px', borderBottom: '1px solid #eee', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 style={{ color: '#333', fontSize: '18px', margin: 0, fontWeight: 'bold' }}>Preferences</h2>
+              <button
+                onClick={() => setShowPreferences(false)}
+                style={{ background: 'none', border: 'none', fontSize: '20px', cursor: 'pointer', color: '#999' }}
+              >
+                &times;
+              </button>
             </div>
-            <p style={{ fontSize: '12px', color: '#888', marginBottom: '20px' }}>
-              If enabled, closing the window will hide the app to system tray instead of exiting.
-            </p>
-            <button
-              onClick={() => setShowPreferences(false)}
-              style={{ width: '100%', padding: '10px', background: '#007bff', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
-            >
-              Close
-            </button>
+
+            {/* Tab Bar */}
+            <div style={{ display: 'flex', background: '#f8f9fa', borderBottom: '1px solid #eee' }}>
+              {["general", "data", "automations", "network", "about"].map((tab) => {
+                const isActive = activePrefTab === tab;
+                const labels: Record<string, string> = {
+                  general: "General",
+                  data: "Data collection",
+                  automations: "Automations",
+                  network: "Network",
+                  about: "About"
+                };
+                return (
+                  <button
+                    key={tab}
+                    onClick={() => setActivePrefTab(tab as any)}
+                    style={{
+                      flex: 1,
+                      padding: '12px 0',
+                      border: 'none',
+                      background: 'none',
+                      borderBottom: isActive ? '3px solid #007bff' : '3px solid transparent',
+                      color: isActive ? '#007bff' : '#555',
+                      fontWeight: isActive ? 'bold' : 'normal',
+                      cursor: 'pointer',
+                      fontSize: '13px',
+                      outline: 'none',
+                      transition: 'all 0.2s',
+                      textAlign: 'center'
+                    }}
+                  >
+                    {labels[tab]}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Tab Content Box */}
+            <div style={{ padding: '24px', minHeight: '220px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+              <div>
+                {activePrefTab === "general" && (
+                  <div>
+                    <div style={{ marginBottom: '15px', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <input
+                        type="checkbox"
+                        id="minToTray"
+                        checked={minToTray}
+                        onChange={(e) => {
+                          setMinToTray(e.target.checked);
+                          invoke("set_minimize_to_tray", { enable: e.target.checked }).catch(console.error);
+                        }}
+                        style={{ width: '16px', height: '16px', cursor: 'pointer' }}
+                      />
+                      <label htmlFor="minToTray" style={{ fontSize: '14px', color: '#333', cursor: 'pointer', fontWeight: 500 }}>
+                        Minimize to Tray on Close
+                      </label>
+                    </div>
+                    <p style={{ fontSize: '13px', color: '#666', lineHeight: 1.5, margin: '0 0 0 26px' }}>
+                      If enabled, closing the main window will hide the application to the system tray instead of exiting immediately.
+                    </p>
+                  </div>
+                )}
+
+                {activePrefTab === "data" && (
+                  <div>
+                    <h3 style={{ fontSize: '15px', color: '#333', margin: '0 0 10px 0', fontWeight: 'bold' }}>Data collection attributes</h3>
+                    <p style={{ fontSize: '13px', color: '#666', lineHeight: 1.5, margin: '0 0 15px 0' }}>
+                      This tracker automatically logs active applications (window title), keyboard & mouse counter levels, and visited URLs.
+                    </p>
+                    <p style={{ fontSize: '13px', color: '#666', lineHeight: 1.5, margin: 0 }}>
+                      Screenshots are periodically captured and securely cached on the local drive before uploading.
+                    </p>
+                  </div>
+                )}
+
+                {activePrefTab === "automations" && (
+                  <div>
+                    <div style={{ marginBottom: '20px' }}>
+                      <h4 style={{ fontSize: '14px', color: '#444', margin: '0 0 10px 0', fontWeight: 'bold' }}>Startup behavior</h4>
+
+                      <div style={{ marginBottom: '10px', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <input
+                          type="checkbox"
+                          id="launchOnStartup"
+                          checked={launchOnStartup}
+                          onChange={(e) => handleLaunchOnStartupToggle(e.target.checked)}
+                          style={{ width: '16px', height: '16px', cursor: 'pointer' }}
+                        />
+                        <label htmlFor="launchOnStartup" style={{ fontSize: '14px', color: '#333', cursor: 'pointer' }}>
+                          Launch Absensi Tracker on startup
+                        </label>
+                      </div>
+
+                      <div style={{ marginLeft: '26px', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <input
+                          type="checkbox"
+                          id="startMinimized"
+                          checked={startMinimized}
+                          onChange={(e) => handleStartMinimizedToggle(e.target.checked)}
+                          style={{ width: '16px', height: '16px', cursor: 'pointer' }}
+                        />
+                        <label htmlFor="startMinimized" style={{ fontSize: '14px', color: '#333', cursor: 'pointer' }}>
+                          Start minimized
+                        </label>
+                      </div>
+                    </div>
+
+                    <div style={{ borderTop: '1px solid #eee', paddingTop: '15px' }}>
+                      <h4 style={{ fontSize: '14px', color: '#444', margin: '0 0 8px 0', fontWeight: 'bold' }}>Automatic start</h4>
+                      <p style={{ fontSize: '13px', color: '#888', margin: 0, fontStyle: 'italic' }}>
+                        No auto start/stop rules have been defined.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {activePrefTab === "network" && (
+                  <div>
+                    <h3 style={{ fontSize: '15px', color: '#333', margin: '0 0 10px 0', fontWeight: 'bold' }}>Network & Proxy</h3>
+                    <p style={{ fontSize: '13px', color: '#666', lineHeight: 1.5, margin: 0 }}>
+                      The client connects directly to endpoints. Proxy auto-configuring is enabled by default.
+                    </p>
+                  </div>
+                )}
+
+                {activePrefTab === "about" && (
+                  <div style={{ textAlign: 'center', padding: '10px 0' }}>
+                    <h3 style={{ fontSize: '18px', color: '#333', margin: '0 0 5px 0', fontWeight: 'bold' }}>Absensi Tracker</h3>
+                    <p style={{ fontSize: '13px', color: '#888', margin: '0 0 15px 0' }}>v0.1.0 (Tauri 2 Distribution)</p>
+                    <p style={{ fontSize: '13px', color: '#555', margin: 0 }}>
+                      Designed to streamline and automate workplace attendance.
+                    </p>
+                    <p style={{ fontSize: '12px', color: '#aaa', margin: '15px 0 0 0' }}>
+                      &copy; 2026 UBIG. All Rights Reserved.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {/* Close Button Footer */}
+              <div style={{ display: 'flex', justifyItems: 'flex-end', justifyContent: 'flex-end', borderTop: '1px solid #eee', marginTop: '20px', paddingTop: '15px' }}>
+                <button
+                  onClick={() => setShowPreferences(false)}
+                  style={{
+                    padding: '8px 24px',
+                    background: '#007bff',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: '4px',
+                    cursor: 'pointer',
+                    fontSize: '14px',
+                    fontWeight: 500
+                  }}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -592,6 +831,42 @@ function App() {
               OK, Saya Mengerti & Lanjutkan
             </button>
           </div>
+        </div>
+      )}
+
+      {!isOnline && (
+        <div style={{
+          position: "fixed",
+          bottom: 16,
+          right: 16,
+          background: "#dc3545",
+          color: "white",
+          padding: "8px 16px",
+          borderRadius: "20px",
+          boxShadow: "0 2px 8px rgba(0,0,0,0.2)",
+          fontSize: "12px",
+          fontWeight: "bold",
+          zIndex: 9999,
+          display: "flex",
+          alignItems: "center",
+          gap: "8px"
+        }}>
+          <style>{`
+            @keyframes offline-pulse {
+              0% { opacity: 0.4; }
+              50% { opacity: 1; }
+              100% { opacity: 0.4; }
+            }
+          `}</style>
+          <span style={{
+            width: 8,
+            height: 8,
+            borderRadius: "50%",
+            background: "#fff",
+            display: "inline-block",
+            animation: "offline-pulse 1.5s infinite"
+          }}></span>
+          Mode Offline
         </div>
       )}
     </div>

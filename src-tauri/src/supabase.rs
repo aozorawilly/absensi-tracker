@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+use crate::logging::log_event;
+
 pub struct SupabaseClient {
     pub url: String,
     _anon_key: String,
@@ -41,14 +43,21 @@ impl SupabaseClient {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
             loop {
                 interval.tick().await;
-                let available = match tokio::time::timeout(
-                    Duration::from_millis(1500),
-                    tokio::net::TcpStream::connect("8.8.8.8:53")
-                ).await {
-                    Ok(Ok(_)) => true,
-                    _ => false,
-                };
-                self.network_available.store(available, std::sync::atomic::Ordering::SeqCst);
+                let available = matches!(
+                    tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        tokio::net::TcpStream::connect("8.8.8.8:53")
+                    ).await,
+                    Ok(Ok(_))
+                );
+                let old_available = self.network_available.swap(available, std::sync::atomic::Ordering::SeqCst);
+                if old_available != available {
+                    if available {
+                        log_event("Connectivity transition: ONLINE detected.");
+                    } else {
+                        log_event("Connectivity transition: OFFLINE detected.");
+                    }
+                }
             }
         });
     }
@@ -80,6 +89,31 @@ impl SupabaseClient {
             Ok(json)
         } else {
             Err(format!("Login failed: {}", response.status()))
+        }
+    }
+
+    pub async fn refresh_session(&self, refresh_token: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}/auth/v1/token?grant_type=refresh_token", self.url);
+        let body = serde_json::json!({
+            "refresh_token": refresh_token,
+        });
+
+        let response = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            let json = response
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json)
+        } else {
+            Err(format!("Token refresh failed: {}", response.status()))
         }
     }
 
@@ -369,6 +403,7 @@ impl SupabaseClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_activity_rpc(
         &self,
         token: &str,
@@ -466,6 +501,7 @@ impl SupabaseClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_app_usage_rpc(
         &self,
         token: &str,
@@ -505,6 +541,7 @@ impl SupabaseClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_url_usage_rpc(
         &self,
         token: &str,

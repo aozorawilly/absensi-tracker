@@ -50,7 +50,7 @@ pub fn start_server(state: Arc<ExtensionState>) {
             if request.method() == &tiny_http::Method::Post && request.url() == "/url" {
                 let mut content = String::new();
                 let reader = request.as_reader();
-                if let Ok(_) = reader.read_to_string(&mut content) {
+                if reader.read_to_string(&mut content).is_ok() {
                     if let Ok(mut payload) = serde_json::from_str::<UrlPayload>(&content) {
                         payload.timestamp = Some(chrono::Local::now());
                         log_event(&format!("Extension URL: {}", payload.url));

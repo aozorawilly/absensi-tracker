@@ -32,7 +32,7 @@ impl TrackerPlugin for EvdevMouseTracker {
         caps.session == "wayland" && caps.evdev_permission
     }
 
-    fn start(&self, tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
+    fn start(&self, _tx: UnboundedSender<TrackerEvent>) -> Result<(), String> {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }

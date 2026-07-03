@@ -426,7 +426,7 @@ impl ScreenshotCapturerSpecific for GnomeScreenshotCliCapturer {
         let temp_str = temp_path.to_string_lossy().to_string();
 
         let output = std::process::Command::new("gnome-screenshot")
-            .args(&["-f", &temp_str])
+            .args(["-f", &temp_str])
             .output()
             .map_err(|e| format!("gnome-screenshot CLI launch failed: {}", e))?;
 
@@ -449,7 +449,7 @@ impl ScreenshotCapturerSpecific for SpectacleScreenshotCapturer {
         let temp_str = temp_path.to_string_lossy().to_string();
 
         let output = std::process::Command::new("spectacle")
-            .args(&["-b", "-n", "-o", &temp_str])
+            .args(["-b", "-n", "-o", &temp_str])
             .output()
             .map_err(|e| format!("Spectacle launch failed: {}", e))?;
 
@@ -489,7 +489,8 @@ impl ScreenshotCapturerSpecific for ScrotScreenshotCapturer {
     }
 }
 
-fn is_command_available(cmd: &str) -> bool {
+#[allow(dead_code)]
+fn is_command_available(_cmd: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         false
@@ -497,7 +498,7 @@ fn is_command_available(cmd: &str) -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         std::process::Command::new("which")
-            .arg(cmd)
+            .arg(_cmd)
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
