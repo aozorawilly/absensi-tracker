@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use tauri::Manager;
-use crate::models::{ActivityRecord, AppUsageLog, UrlUsageLog, ScreenshotRecord};
+use crate::models::{ActivityRecord, AppUsageLog, UrlUsageLog, ScreenshotRecord, Organization, Project};
 
 fn default_version() -> u32 {
     1
@@ -39,6 +39,8 @@ pub struct LocalState {
     pub launch_on_startup: bool,
     #[serde(default = "default_false")]
     pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
 
     // Token management & session persistence
     #[serde(default)]
@@ -73,6 +75,7 @@ impl Default for LocalState {
             last_project_name: None,
             launch_on_startup: true,
             start_minimized: false,
+            minimize_to_tray: true,
             refresh_token: None,
             token_expires_at: None,
             is_tracking_running: false,
@@ -194,5 +197,43 @@ impl PersistenceManager {
 
     pub fn clear_state(&self) {
         let _ = fs::remove_file(self.get_state_path());
+    }
+
+    pub fn save_organizations(&self, orgs: &[Organization]) {
+        let path = self.base_path.join("organizations_cache.json");
+        if let Ok(json) = serde_json::to_string(orgs) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn load_organizations(&self) -> Vec<Organization> {
+        let path = self.base_path.join("organizations_cache.json");
+        if path.exists() {
+            if let Ok(json) = fs::read_to_string(path) {
+                if let Ok(orgs) = serde_json::from_str(&json) {
+                    return orgs;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn save_projects(&self, org_id: i64, projects: &[Project]) {
+        let path = self.base_path.join(format!("projects_{}_cache.json", org_id));
+        if let Ok(json) = serde_json::to_string(projects) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn load_projects(&self, org_id: i64) -> Vec<Project> {
+        let path = self.base_path.join(format!("projects_{}_cache.json", org_id));
+        if path.exists() {
+            if let Ok(json) = fs::read_to_string(path) {
+                if let Ok(projects) = serde_json::from_str(&json) {
+                    return projects;
+                }
+            }
+        }
+        Vec::new()
     }
 }

@@ -879,6 +879,7 @@ pub struct AppState {
     /// This prevents duplicate counting when offline queue is replayed.
     pub slot_seconds_sent: std::sync::Mutex<std::collections::HashMap<String, i32>>,
     pub tracker_manager: std::sync::Mutex<Option<Arc<crate::tracker::TrackerManager>>>,
+    pub is_quitting: std::sync::atomic::AtomicBool,
 }
 
 

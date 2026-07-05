@@ -1,5 +1,6 @@
 use crate::AppState;
 use crate::logging::log_event;
+use crate::models::{Organization, Project};
 use std::sync::Arc;
 use tauri::State;
 
@@ -16,14 +17,21 @@ pub struct LastSelectedInfo {
 }
 
 #[tauri::command]
-pub fn get_minimize_to_tray(state: State<'_, Arc<AppState>>) -> bool {
-    state.minimize_to_tray.load(std::sync::atomic::Ordering::SeqCst)
+pub async fn get_minimize_to_tray(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    Ok(state.minimize_to_tray.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 #[tauri::command]
-pub fn set_minimize_to_tray(enable: bool, state: State<'_, Arc<AppState>>) {
+pub async fn set_minimize_to_tray(enable: bool, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.minimize_to_tray.store(enable, std::sync::atomic::Ordering::SeqCst);
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        let mut ls = pm.load_state().unwrap_or_default();
+        ls.minimize_to_tray = enable;
+        pm.save_state(&ls);
+    }
     log_event(&format!("Minimize to tray set to: {}", enable));
+    Ok(())
 }
 
 #[tauri::command]
@@ -117,4 +125,24 @@ pub async fn set_last_selected(
         pm.save_state(&ls);
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_cached_organizations(state: State<'_, Arc<AppState>>) -> Result<Vec<Organization>, String> {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        Ok(pm.load_organizations())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn get_cached_projects(org_id: i64, state: State<'_, Arc<AppState>>) -> Result<Vec<Project>, String> {
+    let p_lock = state.persistence.lock().await;
+    if let Some(pm) = p_lock.as_ref() {
+        Ok(pm.load_projects(org_id))
+    } else {
+        Ok(Vec::new())
+    }
 }

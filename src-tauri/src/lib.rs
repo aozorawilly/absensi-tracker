@@ -70,13 +70,14 @@ fn get_diagnostics() -> String {
 }
 
 #[tauri::command]
-fn quit_app(state: State<'_, Arc<AppState>>, handle: tauri::AppHandle) -> Result<(), String> {
+fn quit_app(
+    handle: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
     log_event("Application quitting requested by user...");
-    let state_clone = state.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        crate::sync::scheduler::save_local_timer_state(&state_clone).await;
-        handle.exit(0);
-    });
+    state.is_quitting.store(true, Ordering::SeqCst);
+    tauri::async_runtime::block_on(crate::sync::scheduler::save_local_timer_state(state.inner()));
+    handle.exit(0);
     Ok(())
 }
 
@@ -276,6 +277,7 @@ pub fn run() {
         minimize_to_tray: std::sync::atomic::AtomicBool::new(true),
         slot_seconds_sent: std::sync::Mutex::new(std::collections::HashMap::new()),
         tracker_manager: std::sync::Mutex::new(None),
+        is_quitting: std::sync::atomic::AtomicBool::new(false),
     });
 
     let counter = Arc::new(ActivityCounter::new());
@@ -306,24 +308,31 @@ pub fn run() {
         .manage(extension_state)
         .setup(move |app| {
             init_logger(app.handle());
-            app_state_setup.minimize_to_tray.store(true, Ordering::SeqCst);
-            supabase_client.clone().start_heartbeat();
-
             let pm = PersistenceManager::new(app.handle());
-            if let Some(ls) = pm.load_state() {
-                use tauri_plugin_autostart::ManagerExt;
-                let autostart_manager = app.handle().autolaunch();
-                let is_enabled = autostart_manager.is_enabled().unwrap_or(false);
-                if ls.launch_on_startup && !is_enabled {
-                    let _ = autostart_manager.enable();
-                } else if !ls.launch_on_startup && is_enabled {
-                    let _ = autostart_manager.disable();
-                }
-            } else {
-                use tauri_plugin_autostart::ManagerExt;
-                let autostart_manager = app.handle().autolaunch();
-                let _ = autostart_manager.enable();
+            let ls = pm.load_state().unwrap_or_else(|| {
+                let default_state = crate::persistence::LocalState::default();
+                pm.save_state(&default_state);
+                default_state
+            });
+
+            {
+                let mut user_id_lock = app_state_setup.user_id.blocking_lock();
+                *user_id_lock = ls.last_user_id.clone();
+                let mut token_lock = app_state_setup.auth_token.blocking_lock();
+                *token_lock = ls.auth_token.clone();
             }
+
+            use tauri_plugin_autostart::ManagerExt;
+            let autostart_manager = app.handle().autolaunch();
+            let is_enabled = autostart_manager.is_enabled().unwrap_or(false);
+            if ls.launch_on_startup && !is_enabled {
+                let _ = autostart_manager.enable();
+            } else if !ls.launch_on_startup && is_enabled {
+                let _ = autostart_manager.disable();
+            }
+
+            app_state_setup.minimize_to_tray.store(ls.minimize_to_tray, Ordering::SeqCst);
+            supabase_client.clone().start_heartbeat();
 
             {
                 let mut p_lock = app_state_setup.persistence.blocking_lock();
@@ -342,14 +351,17 @@ pub fn run() {
                 crate::sync::scheduler::start_screenshot_loop(ss_state).await;
             });
 
-            // Delegate startup decisions to StartupManager
-            crate::startup::StartupManager::decide_window_behavior(app);
-
             let window = app.get_webview_window("main").unwrap();
             let window_clone = window.clone();
             let app_state_close = app_state_setup.clone();
             window.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    // If quit was requested programmatically, allow close without dialog
+                    if app_state_close.is_quitting.load(Ordering::SeqCst) {
+                        log_event("Quitting: allowing close (is_quitting=true).");
+                        return;
+                    }
+
                     let min_to_tray = app_state_close.minimize_to_tray.load(Ordering::SeqCst);
                     
                     if min_to_tray {
@@ -367,6 +379,7 @@ pub fn run() {
                                 .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("Ya".to_string(), "Tidak".to_string()))
                                 .show(move |confirmed| {
                                     if confirmed {
+                                        app_state_inner.is_quitting.store(true, std::sync::atomic::Ordering::SeqCst);
                                         tauri::async_runtime::block_on(crate::sync::scheduler::save_local_timer_state(&app_state_inner));
                                         window_inner.app_handle().exit(0);
                                     }
@@ -391,8 +404,6 @@ pub fn run() {
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "quit" => {
                         log_event("Application quitting via tray menu...");
-                        let state = app.state::<Arc<AppState>>();
-                        tauri::async_runtime::block_on(crate::sync::scheduler::save_local_timer_state(&state));
                         app.exit(0);
                     }
                     "show" => {
@@ -449,6 +460,8 @@ pub fn run() {
             crate::session::cache::set_launch_on_startup,
             crate::session::cache::get_last_selected,
             crate::session::cache::set_last_selected,
+            crate::session::cache::get_cached_organizations,
+            crate::session::cache::get_cached_projects,
             crate::sync::rpc::get_organizations,
             crate::sync::rpc::get_org_seconds,
             crate::sync::rpc::get_project_seconds,
@@ -462,10 +475,17 @@ pub fn run() {
         .expect("error while building tauri application");
 
     let app_state_exit = app_state;
-    app.run(move |_app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { .. } = event {
-            log_event("Exit requested. Saving timer state...");
-            tauri::async_runtime::block_on(crate::sync::scheduler::save_local_timer_state(&app_state_exit));
+    app.run(move |app_handle, event| {
+        match event {
+            tauri::RunEvent::Ready => {
+                log_event("Application ready event fired. Executing startup window behavior...");
+                crate::startup::StartupManager::decide_window_behavior(app_handle);
+            }
+            tauri::RunEvent::ExitRequested { .. } => {
+                log_event("Exit requested. Saving timer state...");
+                tauri::async_runtime::block_on(crate::sync::scheduler::save_local_timer_state(&app_state_exit));
+            }
+            _ => {}
         }
     });
 }

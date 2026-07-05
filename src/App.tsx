@@ -4,6 +4,8 @@ import { Sidebar } from "./components/Sidebar";
 import { TaskList } from "./components/TaskList";
 import { listen } from "@tauri-apps/api/event";
 import { message } from "@tauri-apps/plugin-dialog";
+import { log } from "./utils/log";
+import { fetchWithRetry } from "./utils/fetchWithRetry";
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -70,16 +72,23 @@ function App() {
 
     // 3. Auto-login on mount
     const checkSession = async () => {
+      log("[Startup] checkSession() called");
       try {
         const session: any = await invoke("get_session");
         if (session && session.authenticated) {
           const metadata = session.user?.user_metadata || {};
-          setEmail(session.user.email);
-          setUserNickname(session.nickname || metadata.full_name || metadata.display_name || session.user.email.split('@')[0]);
+          const userEmail = session.user.email;
+          const nickname = session.nickname || metadata.full_name || metadata.display_name || userEmail.split('@')[0];
+          setEmail(userEmail);
+          setUserNickname(nickname);
+          log(`[Startup] Session restored: ${userEmail} (nickname: ${nickname})`);
           setIsAuthenticated(true);
+          log("[Startup] isAuthenticated → true");
+        } else {
+          log("[Startup] No valid session found");
         }
       } catch (err) {
-        console.error("Auto-login failed:", err);
+        log(`[Startup] checkSession FAILED: ${err}`);
       }
     };
     checkSession();
@@ -130,6 +139,7 @@ function App() {
 
   useEffect(() => {
     if (isAuthenticated) {
+      log("[Startup] isAuthenticated=true, triggering fetchOrganizations");
       fetchOrganizations();
     }
   }, [isAuthenticated]);
@@ -186,54 +196,120 @@ function App() {
 
 
   const fetchOrganizations = async () => {
+    const MAX_RETRIES = 3;
+    log(`[Startup] fetchOrganizations() called`);
+
+    // --- Cache-first startup flow ---
     try {
-      const data: any[] = await invoke("get_organizations");
+      log("[Startup] Loading cached orgs...");
+      const cachedOrgs: any[] = await invoke("get_cached_organizations");
+      if (cachedOrgs && cachedOrgs.length > 0) {
+        setOrganizations(cachedOrgs);
+        log(`[Startup] Loaded ${cachedOrgs.length} cached organizations. Displaying immediately.`);
+
+        const lastSelected: any = await invoke("get_last_selected");
+        if (lastSelected && lastSelected.orgId && lastSelected.projectId) {
+          const orgExists = cachedOrgs.some(o => o.id === lastSelected.orgId);
+          if (orgExists) {
+            handleOrgChange(lastSelected.orgId, lastSelected.projectId, cachedOrgs);
+          }
+        }
+      }
+    } catch (e) {
+      log(`[Startup] Failed to load cached organizations: ${e}`);
+    }
+
+    log("[Startup] Fetching fresh orgs from server...");
+    try {
+      const data = await fetchWithRetry<any[]>(() => invoke("get_organizations"), {
+        label: "get_organizations", maxRetries: MAX_RETRIES
+      });
+      log(`[Startup] get_organizations SUCCESS: received ${data.length} orgs`);
       setOrganizations(data);
 
       const lastSelected: any = await invoke("get_last_selected");
       if (lastSelected && lastSelected.orgId && lastSelected.projectId) {
         const orgExists = data.some(o => o.id === lastSelected.orgId);
         if (orgExists) {
+          log(`[Startup] Restoring last selected org=${lastSelected.orgId} project=${lastSelected.projectId}`);
           handleOrgChange(lastSelected.orgId, lastSelected.projectId, data);
+        } else {
+          log(`[Startup] Last selected org ${lastSelected.orgId} not found in fetched data`);
         }
+      } else {
+        log(`[Startup] No last selected org/project to restore`);
       }
     } catch (err) {
-      console.error("Failed to fetch orgs:", err);
-      // Offline fallback: Use the last selected org/project so the UI doesn't look empty!
-      try {
-        const lastSelected: any = await invoke("get_last_selected");
-        if (lastSelected && lastSelected.orgId) {
-          setOrganizations([{
-            id: lastSelected.orgId,
-            organization: {
+      log("[Startup] All retries exhausted.");
+      // Only use fallback if organizations state is completely empty
+      if (organizations.length === 0) {
+        log("[Startup] Organizations empty, attempting lastSelected fallback...");
+        try {
+          const lastSelected: any = await invoke("get_last_selected");
+          if (lastSelected && lastSelected.orgId) {
+            setOrganizations([{
               id: lastSelected.orgId,
-              name: lastSelected.orgName || "Cached Organization"
-            },
-            member_id: 0,
-            memberId: 0
-          }]);
-          setSelectedOrgId(lastSelected.orgId);
-          if (lastSelected.projectId) {
-            setProjects([{
-              id: lastSelected.projectId,
-              name: lastSelected.projectName || "Cached Project",
-              total_seconds: 0
+              name: lastSelected.orgName || "Cached Organization",
+              member_id: 0,
             }]);
-            setSelectedProjectId(lastSelected.projectId);
+            setSelectedOrgId(lastSelected.orgId);
+            if (lastSelected.projectId) {
+              setProjects([{
+                id: lastSelected.projectId,
+                name: lastSelected.projectName || "Cached Project",
+                total_seconds: 0
+              }]);
+              setSelectedProjectId(lastSelected.projectId);
+            }
+            log(`[Startup] Fallback applied: org=${lastSelected.orgName}, project=${lastSelected.projectName}`);
+          } else {
+            log("[Startup] No lastSelected data available for fallback");
           }
+        } catch (fallbackErr) {
+          log(`[Startup] Fallback failed: ${fallbackErr}`);
         }
-      } catch (fallbackErr) {
-        console.error("Offline fallback failed:", fallbackErr);
+      } else {
+        log(`[Startup] Keeping existing ${organizations.length} orgs in state`);
       }
     }
   };
 
   const fetchProjects = async (orgId: number, switchSeq?: number) => {
     try {
+      // --- Cache-first logic ---
+      try {
+        const cachedProjects: any[] = await invoke("get_cached_projects", { orgId });
+        if (cachedProjects && cachedProjects.length > 0) {
+          const initialCached = cachedProjects.map((p) => ({ ...p, total_seconds: 0 }));
+          if (switchSeq === undefined || orgSwitchSeqRef.current === switchSeq) {
+            setProjects(initialCached);
+            log(`[Startup] Loaded ${cachedProjects.length} cached projects for org ${orgId}.`);
+          }
+        }
+      } catch (e) {
+        log(`[Startup] Failed to load cached projects: ${e}`);
+      }
+      // -------------------------
+
       const selectedOrg = organizations.find((org) => org.id === orgId);
       const memberId = selectedOrg?.member_id ?? selectedOrg?.memberId ?? null;
 
-      const data: any[] = await invoke("get_projects", { orgId, memberId });
+      const MAX_RETRIES = 3;
+      let data: any[] = [];
+      for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        try {
+          data = await invoke("get_projects", { orgId, memberId });
+          break; // success
+        } catch (err) {
+          log(`[Startup] get_projects failed attempt ${attempt}/${MAX_RETRIES}: ${err}`);
+          if (attempt < MAX_RETRIES) {
+            await new Promise(r => setTimeout(r, 2000 * Math.pow(2, attempt - 1)));
+          } else {
+            throw err;
+          }
+        }
+      }
+
       // Show projects immediately with 0:00 so list appears right away
       const initialProjects = data.map((p) => ({ ...p, total_seconds: 0 }));
       if (switchSeq !== undefined && orgSwitchSeqRef.current !== switchSeq) return [];
@@ -250,8 +326,8 @@ function App() {
       });
       return initialProjects;
     } catch (err) {
-      console.error("Failed to fetch projects:", err);
-      setProjects([]);
+      log(`[Startup] Failed to fetch fresh projects: ${err}`);
+      // Do not clear the cache-loaded projects if we fail, so we don't setProjects([])
       return [];
     }
   };

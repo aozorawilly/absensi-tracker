@@ -40,7 +40,15 @@ pub async fn get_organizations(state: State<'_, Arc<AppState>>) -> Result<Vec<Or
         let guard = state.user_id.lock().await;
         guard.clone().ok_or("Not authenticated")?
     };
-    state.supabase.get_organizations(&token, &user_id).await
+    match state.supabase.get_organizations(&token, &user_id).await {
+        Ok(orgs) => {
+            if let Some(pm) = state.persistence.lock().await.as_ref() {
+                pm.save_organizations(&orgs);
+            }
+            Ok(orgs)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[tauri::command]
@@ -96,7 +104,15 @@ pub async fn get_projects(
 ) -> Result<Vec<Project>, String> {
     let token = get_valid_token_or_refresh(state.inner()).await?;
     let member_id = member_id.unwrap_or_else(|| state.member_id.load(Ordering::SeqCst));
-    state.supabase.get_projects_for_member(&token, member_id, org_id).await
+    match state.supabase.get_projects_for_member(&token, member_id, org_id).await {
+        Ok(projects) => {
+            if let Some(pm) = state.persistence.lock().await.as_ref() {
+                pm.save_projects(org_id, &projects);
+            }
+            Ok(projects)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[tauri::command]
