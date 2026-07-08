@@ -109,6 +109,7 @@ pub struct OfflineQueue {
 
 pub struct PersistenceManager {
     base_path: PathBuf,
+    pub db: std::sync::Arc<crate::db::DatabaseManager>,
 }
 
 impl PersistenceManager {
@@ -117,7 +118,8 @@ impl PersistenceManager {
         if !path.exists() {
             let _ = fs::create_dir_all(&path);
         }
-        Self { base_path: path }
+        let db = std::sync::Arc::new(crate::db::DatabaseManager::new(app_handle));
+        Self { base_path: path, db }
     }
 
     fn get_state_path(&self) -> PathBuf {
@@ -150,21 +152,14 @@ impl PersistenceManager {
         None
     }
 
-    pub fn save_queue(&self, queue: &OfflineQueue) {
-        if let Ok(json) = serde_json::to_string(queue) {
-            let _ = fs::write(self.get_queue_path(), json);
-        }
+    #[allow(dead_code)]
+    pub fn save_queue(&self, _queue: &OfflineQueue) {
+        // Deprecated: Queue is now managed in SQLite via add_activity, add_screenshot, etc.
     }
 
+    #[allow(dead_code)]
     pub fn load_queue(&self) -> OfflineQueue {
-        let path = self.get_queue_path();
-        if path.exists() {
-            if let Ok(json) = fs::read_to_string(path) {
-                if let Ok(queue) = serde_json::from_str(&json) {
-                    return queue;
-                }
-            }
-        }
+        // Deprecated: Sync scheduler should pull directly from `self.db.pool.get()` using repositories
         OfflineQueue {
             screenshots: Vec::new(),
             activities: Vec::new(),
@@ -172,27 +167,31 @@ impl PersistenceManager {
         }
     }
 
-    #[allow(dead_code)]
     pub fn add_screenshot(&self, shot: OfflineScreenshot) {
-        let mut queue = self.load_queue();
-        queue.screenshots.push(shot);
-        self.save_queue(&queue);
+        if let Ok(conn) = self.db.pool.get() {
+            let _ = crate::db::repositories::screenshot::insert_screenshot(&conn, shot, None);
+        }
     }
 
     pub fn add_activity(&self, act: ActivityRecord) {
-        let mut queue = self.load_queue();
-        queue.activities.push(act);
-        self.save_queue(&queue);
+        if let Ok(conn) = self.db.pool.get() {
+            let _ = crate::db::repositories::activity::insert_activity(&conn, &act, 0, 0); // Keys/clicks could be updated if passed
+        }
     }
 
     pub fn add_usage(&self, usage: OfflineUsage) {
-        let mut queue = self.load_queue();
-        queue.usage_batches.push(usage);
-        self.save_queue(&queue);
+        if let Ok(conn) = self.db.pool.get() {
+            for app in &usage.app_usage {
+                let _ = crate::db::repositories::usage::insert_app_usage(&conn, app, &usage.recorded_at);
+            }
+            for url in &usage.url_usage {
+                let _ = crate::db::repositories::usage::insert_url_usage(&conn, url, &usage.recorded_at);
+            }
+        }
     }
 
     pub fn clear_queue(&self) {
-        let _ = fs::remove_file(self.get_queue_path());
+        // Deprecated in SQLite
     }
 
     pub fn clear_state(&self) {

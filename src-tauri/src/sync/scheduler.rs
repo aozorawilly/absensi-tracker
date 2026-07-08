@@ -109,7 +109,7 @@ pub async fn perform_sync_with_context(
     };
 
     // 1. Sync metrics to server (Delta sync)
-    if is_tracking || counter.keys_count.load(Ordering::SeqCst) > 0 {
+    if is_tracking || counter.keys_count.load(Ordering::SeqCst) > 0 || counter.tracked_seconds_since_sync.load(Ordering::SeqCst) > 0 {
         sync_internal(state, counter, &token, member_id, p_opt, now_utc, &user_id).await;
     }
 
@@ -160,7 +160,7 @@ pub async fn perform_sync_with_context(
 }
 
 pub async fn start_sync_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>, handle: AppHandle) {
-    let mut backoff_seconds = 60;
+    let mut backoff_seconds = 5;
 
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(backoff_seconds)).await;
@@ -180,25 +180,45 @@ pub async fn start_sync_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>
         }
         perform_sync(&state, &counter, &handle).await;
 
-        let is_clean = {
-            let mut empty = true;
-            if let Some(pm) = state.persistence.lock().await.as_ref() {
-                let q = pm.load_queue();
-                if !q.screenshots.is_empty() || !q.activities.is_empty() || !q.usage_batches.is_empty() {
-                    empty = false;
+        let mut anything_flushed = false;
+        
+        if let Ok(token) = get_valid_token_or_refresh(&state).await {
+            anything_flushed = flush_offline_queue(state.clone(), token).await;
+        }
+        
+        // Adaptive Jitter Polling based on User Blueprint
+        if anything_flushed {
+            backoff_seconds = 5; // Fast flush
+        } else {
+            backoff_seconds = match backoff_seconds {
+                5 => 10,
+                10 => 20,
+                20..=90 => 30, // Stabilize at 30s when idle
+                _ => 30
+            };
+        }
+    }
+}
+
+pub async fn start_cleanup_loop(state: Arc<AppState>) {
+    loop {
+        // Run cleanup every 1 Hour
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        if let Some(pm) = state.persistence.lock().await.as_ref() {
+            if let Ok(conn) = pm.db.pool.get() {
+                let a = crate::db::repositories::activity::cleanup_synced(&conn).unwrap_or(0);
+                let u = crate::db::repositories::usage::cleanup_synced(&conn).unwrap_or(0);
+                let s = crate::db::repositories::screenshot::cleanup_synced(&conn).unwrap_or(0);
+                
+                if a > 0 || u > 0 || s > 0 {
+                    log_event(&format!("Cleanup Worker: Deleted {} synced activities, {} usage, {} screenshots.", a, u, s));
+                }
+                
+                // Incremental vacuum to shrink file
+                if let Err(e) = conn.execute("PRAGMA incremental_vacuum(500)", []) {
+                    log_event(&format!("Cleanup Worker Vacuum error: {}", e));
                 }
             }
-            empty
-        };
-        
-        if !state.supabase.is_network_available() || !is_clean {
-            backoff_seconds = (backoff_seconds * 2).min(480);
-            log_event(&format!("Sync issues detected. Increasing backoff to {} seconds", backoff_seconds));
-        } else {
-            if backoff_seconds > 60 {
-                log_event("Connection stable. Resetting sync interval to 60s.");
-            }
-            backoff_seconds = 60;
         }
     }
 }

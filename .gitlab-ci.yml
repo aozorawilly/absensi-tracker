@@ -1,6 +1,7 @@
 stages:
   - build
   - package
+  - release
 
 cache:
   key: ${CI_COMMIT_REF_SLUG}
@@ -210,3 +211,99 @@ package_arch:
     - main
     - dev
     - tags
+
+# =============================================================================
+# STAGE 3: Auto-Update Release & latest.json (Hanya jalan pada Tag)
+# =============================================================================
+release_linux:
+  stage: release
+  needs:
+    - build_linux
+  tags:
+    - nodejs
+  only:
+    - tags # HANYA JALAN KETIKA ADA GIT TAG (e.g., git tag v0.1.1)
+  
+  script:
+    - echo "=== Memulai Publikasi Rilis Tauri Updater (Linux) ==="
+    - export VERSION=$CI_COMMIT_TAG
+    - export PACKAGE_REGISTRY_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/ubig-absensi/${VERSION}"
+    
+    # 1. Menyiapkan file AppImage.tar.gz & signature
+    - echo "Mencari Tauri bundle AppImage (biasanya untuk Linux Auto Update)..."
+    - APPIMAGE_TAR=$(find src-tauri/target/release/bundle/appimage -name "*.AppImage.tar.gz" | head -n 1)
+    - APPIMAGE_SIG=$(find src-tauri/target/release/bundle/appimage -name "*.AppImage.tar.gz.sig" | head -n 1)
+    
+    - |
+      if [ -z "$APPIMAGE_TAR" ] || [ -z "$APPIMAGE_SIG" ]; then
+        echo "PERINGATAN: File .AppImage.tar.gz atau .sig tidak ditemukan!"
+        echo "Pastikan ENV TAURI_SIGNING_PRIVATE_KEY & TAURI_SIGNING_PRIVATE_KEY_PASSWORD diset di Settings -> CI/CD -> Variables."
+        exit 1
+      fi
+
+    - echo "Membaca signature..."
+    - SIGNATURE_TEXT=$(cat "$APPIMAGE_SIG")
+
+    # 2. Upload file `.AppImage.tar.gz` dan `.sig` ke Package Registry GitLab
+    - echo "Mengunggah ${APPIMAGE_TAR} ke GitLab Package Registry..."
+    - |
+      curl --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+           --upload-file "$APPIMAGE_TAR" \
+           "${PACKAGE_REGISTRY_URL}/AbsensiTracker-${VERSION}-linux.AppImage.tar.gz"
+           
+    - echo "Mengunggah ${APPIMAGE_SIG} ke GitLab Package Registry..."
+    - |
+      curl --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+           --upload-file "$APPIMAGE_SIG" \
+           "${PACKAGE_REGISTRY_URL}/AbsensiTracker-${VERSION}-linux.AppImage.tar.gz.sig"
+
+    # 3. Membuat file latest.json
+    - echo "Merakit file latest.json untuk Tauri Auto-Updater..."
+    - DATE_NOW=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    - LINUX_URL="${PACKAGE_REGISTRY_URL}/AbsensiTracker-${VERSION}-linux.AppImage.tar.gz"
+    - |
+      node -e "
+        const fs = require('fs');
+        const latest = {
+          version: '${VERSION}'.replace(/^v/, ''),
+          notes: 'Update minor.',
+          pub_date: '${DATE_NOW}',
+          platforms: {
+            'linux-x86_64': {
+              signature: '${SIGNATURE_TEXT}',
+              url: '${LINUX_URL}'
+            },
+            'windows-x86_64': {
+              signature: 'WINDOWS_SIGNATURE_HERE (TAMBAHKAN MANUAL DI GITLAB)',
+              url: 'WINDOWS_MSI_URL_HERE (TAMBAHKAN MANUAL DI GITLAB)'
+            }
+          }
+        };
+        fs.writeFileSync('latest.json', JSON.stringify(latest, null, 2));
+      "
+      
+    - echo "Mengunggah latest.json ke Package Registry..."
+    - |
+      curl --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+           --upload-file latest.json \
+           "${PACKAGE_REGISTRY_URL}/latest.json"
+
+    # 4. Create GitLab Release
+    - echo "Membuat Release di GitLab..."
+    - |
+      curl --request POST --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+           --header "Content-Type: application/json" \
+           --data "{
+             \"name\": \"Release ${VERSION}\",
+             \"tag_name\": \"${VERSION}\",
+             \"description\": \"Rilis Linux update otomatis. Untuk Windows, mohon edit latest.json dan lampirkan manual di menu Releases.\",
+             \"assets\": {
+               \"links\": [
+                 { \"name\": \"latest.json\", \"url\": \"${PACKAGE_REGISTRY_URL}/latest.json\", \"link_type\":\"other\" },
+                 { \"name\": \"Linux AppImage.tar.gz\", \"url\": \"${PACKAGE_REGISTRY_URL}/AbsensiTracker-${VERSION}-linux.AppImage.tar.gz\", \"link_type\":\"package\" }
+               ]
+             }
+           }" \
+           "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases" || echo "Release mungkin sudah ada."
+           
+    - echo "=== Selesai! CEK menu RELEASES di GitLab ==="

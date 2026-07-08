@@ -1,3 +1,4 @@
+mod db;
 mod logging;
 mod models;
 mod screenshot;
@@ -351,6 +352,11 @@ pub fn run() {
                 crate::sync::scheduler::start_screenshot_loop(ss_state).await;
             });
 
+            let cleanup_state = app_state_setup.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::sync::scheduler::start_cleanup_loop(cleanup_state).await;
+            });
+
             let window = app.get_webview_window("main").unwrap();
             let window_clone = window.clone();
             let app_state_close = app_state_setup.clone();
@@ -482,8 +488,18 @@ pub fn run() {
                 crate::startup::StartupManager::decide_window_behavior(app_handle);
             }
             tauri::RunEvent::ExitRequested { .. } => {
-                log_event("Exit requested. Saving timer state...");
-                tauri::async_runtime::block_on(crate::sync::scheduler::save_local_timer_state(&app_state_exit));
+                log_event("Exit requested. Saving timer state and graceful flushing...");
+                tauri::async_runtime::block_on(async {
+                    crate::sync::scheduler::save_local_timer_state(&app_state_exit).await;
+                    log_event("Attempting final graceful flush (max 5 seconds)...");
+                    if let Ok(token) = crate::session::refresh::get_valid_token_or_refresh(&app_state_exit).await {
+                       let _ = tokio::time::timeout(
+                           std::time::Duration::from_secs(5), 
+                           crate::sync::queue::flush_offline_queue(app_state_exit.clone(), token)
+                       ).await;
+                    }
+                    log_event("Graceful shutdown sequence complete.");
+                });
             }
             _ => {}
         }

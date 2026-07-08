@@ -14,6 +14,9 @@ pub mod screenshot;
 pub mod browser;
 pub mod platform;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 #[cfg(test)]
 pub mod tests;
 
@@ -86,6 +89,9 @@ impl TrackerManager {
             
             while is_running_clone.load(Ordering::SeqCst) {
                 if let Ok(event) = rx.try_recv() {
+                    if !counter_clone.is_tracking.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let mut has_input = false;
                     match event {
                         TrackerEvent::KeyboardActive(count) => {
@@ -198,6 +204,8 @@ impl TrackerManager {
             // Mouse
             Arc::new(mouse::EvdevMouseTracker::new()),
             Arc::new(mouse::DeviceQueryMouseTracker::new()),
+            #[cfg(target_os = "windows")]
+            Arc::new(mouse::WindowsMouseScrollTracker::new()),
 
             // Screenshots
             Arc::new(screenshot::PortalScreenshotCapturer::new()),
