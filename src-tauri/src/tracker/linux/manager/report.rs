@@ -33,7 +33,7 @@ pub fn generate_capability_report(caps: &SystemCapabilities) -> String {
                 CapabilityState::Unknown => "[UNKNOWN] (not probed)".to_string(),
             }
         } else {
-            "[UNKNOWN] (not probed)".to_string();
+            "[UNKNOWN] (not probed)".to_string()
         };
         r.push_str(&format!("{} : {}\n", label, status_str));
     }

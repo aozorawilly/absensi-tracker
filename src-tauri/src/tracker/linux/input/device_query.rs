@@ -4,16 +4,18 @@ use super::MouseInputInfo;
 use device_query::{DeviceQuery, DeviceState};
 use std::sync::Mutex;
 
+thread_local! {
+    static DEVICE_STATE: DeviceState = DeviceState::new();
+}
+
 // 1. DeviceQuery Keyboard Backend
 pub struct DeviceQueryKeyboardBackend {
-    device_state: DeviceState,
     last_keys: Mutex<Vec<device_query::Keycode>>,
 }
 
 impl DeviceQueryKeyboardBackend {
     pub fn new() -> Self {
         Self {
-            device_state: DeviceState::new(),
             last_keys: Mutex::new(Vec::new()),
         }
     }
@@ -42,7 +44,7 @@ impl PlatformBackend<u32> for DeviceQueryKeyboardBackend {
     }
 
     fn execute(&self, _ctx: &BackendContext) -> Result<u32, BackendError> {
-        let current_keys = self.device_state.get_keys();
+        let current_keys = DEVICE_STATE.with(|ds| ds.get_keys());
         let mut last_keys_guard = self.last_keys.lock().unwrap();
         
         let mut new_presses = 0;
@@ -59,14 +61,12 @@ impl PlatformBackend<u32> for DeviceQueryKeyboardBackend {
 
 // 2. DeviceQuery Mouse Backend
 pub struct DeviceQueryMouseBackend {
-    device_state: DeviceState,
     last_mouse: Mutex<((i32, i32), Vec<bool>)>,
 }
 
 impl DeviceQueryMouseBackend {
     pub fn new() -> Self {
         Self {
-            device_state: DeviceState::new(),
             last_mouse: Mutex::new(((0, 0), Vec::new())),
         }
     }
@@ -95,7 +95,7 @@ impl PlatformBackend<MouseInputInfo> for DeviceQueryMouseBackend {
     }
 
     fn execute(&self, _ctx: &BackendContext) -> Result<MouseInputInfo, BackendError> {
-        let mouse_state = self.device_state.get_mouse();
+        let mouse_state = DEVICE_STATE.with(|ds| ds.get_mouse());
         let mut last_mouse_guard = self.last_mouse.lock().unwrap();
 
         let mut clicks = 0;
