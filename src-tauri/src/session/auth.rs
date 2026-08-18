@@ -2,6 +2,7 @@ use crate::AppState;
 use crate::logging::log_event;
 use crate::tracking::ActivityCounter;
 use crate::sync::scheduler::perform_sync_with_context;
+use crate::persistence::VaultManager;
 use std::sync::Arc;
 use tauri::State;
 
@@ -33,18 +34,23 @@ pub async fn login(
         let expires_in = result.get("expires_in").and_then(|e| e.as_i64()).unwrap_or(3600);
         let expires_at = chrono::Utc::now().timestamp() + expires_in;
 
-        // Save to persistence
+                // Save to persistence
         {
             let p_lock = state.persistence.lock().await;
             if let Some(pm) = p_lock.as_ref() {
                 let mut ls = pm.load_state().unwrap_or_default();
-                ls.auth_token = Some(token.to_string());
-                ls.refresh_token = refresh_token.map(|r| r.to_string());
-                ls.token_expires_at = Some(expires_at);
+                // ls.auth_token is skipped and won't be serialized to local_cache
                 ls.last_user_id = Some(user_id.to_string());
                 ls.user_email = Some(email.clone());
                 ls.user_nickname = Some(nickname.to_string());
                 pm.save_state(&ls);
+                
+                // Save sensitive tokens to Vault
+                let _ = VaultManager::save_token("auth_token", token);
+                if let Some(r_token) = refresh_token {
+                    let _ = VaultManager::save_token("refresh_token", r_token);
+                }
+                let _ = VaultManager::save_token("token_expires_at", &expires_at.to_string());
             }
         }
 
@@ -83,16 +89,20 @@ pub async fn logout(
         ).await;
     }
 
-    // 3. Clear persistent and memory state
+        // 3. Clear persistent and memory state
     {
         let p_lock = state.persistence.lock().await;
         if let Some(pm) = p_lock.as_ref() {
             let mut ls = pm.load_state().unwrap_or_default();
-            ls.auth_token = None;
             ls.last_user_id = None;
             ls.user_email = None;
             ls.user_nickname = None;
             pm.save_state(&ls);
+            
+            // Delete from Vault
+            let _ = VaultManager::delete_token("auth_token");
+            let _ = VaultManager::delete_token("refresh_token");
+            let _ = VaultManager::delete_token("token_expires_at");
         }
     }
     {

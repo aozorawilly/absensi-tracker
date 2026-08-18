@@ -1,34 +1,49 @@
-# Logs
-logs
+# ========================
+# 1. Node & Frontend
+# ========================
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# ========================
+# 2. Logs & Environment
+# ========================
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
-yarn-error.log*
 pnpm-debug.log*
-lerna-debug.log*
+.env
+.env.*
+!.env.example
 
-node_modules
-dist
-dist-ssr
-*.local
-
-# Editor directories and files
+# ========================
+# 3. OS & Editor
+# ========================
+.DS_Store
+Thumbs.db
 .vscode/*
 !.vscode/extensions.json
-.idea
-.DS_Store
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
+!.vscode/settings.json
+.idea/
 
-# Sensitive Data
-.env
-sync_logs.txt
-*.txt
-db_output.json
+# ========================
+# 4. TEMP, SCRATCH & JUNK FILES (Khusus proyek Anda)
+# ========================
+# Abaikan semua script uji coba
+scratch_*.py
 tmp_*.mjs
+# Abaikan semua hasil output/diff teks dan database
+diff*.txt
+db_output.json
+sync_logs.txt
+# Abaikan file arsip backup besar
+project-source.zip
+*.zip
 
-# Rust Build Artifacts
+# ========================
+# 5. Rust / Tauri Build Artifacts
+# ========================
 src-tauri/target/
+src-tauri/gen/

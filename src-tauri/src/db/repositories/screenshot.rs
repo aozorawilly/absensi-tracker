@@ -6,7 +6,9 @@ use uuid::Uuid;
 pub struct OfflineScreenshotMeta {
     pub uuid: String,
     pub record: ScreenshotRecord,
+    #[allow(dead_code)]
     pub status: String,
+    #[allow(dead_code)]
     pub retry_count: i32,
 }
 
@@ -41,10 +43,18 @@ pub fn insert_screenshot(conn: &Connection, shot: OfflineScreenshot, activity_uu
         ]
     )?;
     
+    let encrypted_data = match crate::crypto::encrypt_blob(&shot.data) {
+        Ok(enc) => enc,
+        Err(e) => {
+            crate::logging::log_event(&format!("Failed to encrypt screenshot: {}", e));
+            shot.data // fallback to plain if encryption fails
+        }
+    };
+    
     // 2. Insert BLOB payload in separate table to keep main table fast
     let _ = tx.execute(
         "INSERT INTO offline_screenshot_blobs (screenshot_uuid, blob_data) VALUES (?1, ?2)",
-        params![uuid, shot.data]
+        params![uuid, encrypted_data]
     )?;
     
     tx.commit()?;
@@ -115,7 +125,13 @@ pub fn get_blob_and_mark_uploading(conn: &Connection, uuid: &str) -> Result<Vec<
     );
     
     tx.commit()?;
-    Ok(blob)
+    
+    let decrypted_blob = match crate::crypto::decrypt_blob(&blob) {
+        Ok(dec) => dec,
+        Err(_) => blob, // Fallback if it wasn't encrypted or decryption fails
+    };
+    
+    Ok(decrypted_blob)
 }
 
 pub fn update_status(conn: &Connection, uuid: &str, new_status: &str, error_msg: Option<&str>, is_fatal: bool) -> Result<()> {

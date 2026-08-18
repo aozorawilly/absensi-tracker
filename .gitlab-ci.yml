@@ -225,9 +225,11 @@ release_linux:
     - tags # HANYA JALAN KETIKA ADA GIT TAG (e.g., git tag v0.1.1)
   
   script:
-    - echo "=== Memulai Publikasi Rilis Tauri Updater (Linux) ==="
+    - echo "=== Memulai Publikasi Rilis Tauri Updater (Linux) ke Repo Publik ==="
     - export VERSION=$CI_COMMIT_TAG
-    - export PACKAGE_REGISTRY_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/ubig-absensi/${VERSION}"
+    # Menggunakan URL-encoded path dari repo publik untuk mengakses API Package Registry-nya
+    - export PUBLIC_PROJECT_PATH="absensi%2Fabsensi-desktop-releases"
+    - export PACKAGE_REGISTRY_URL="${CI_API_V4_URL}/projects/${PUBLIC_PROJECT_PATH}/packages/generic/ubig-absensi/${VERSION}"
     
     # 1. Menyiapkan file AppImage.tar.gz & signature
     - echo "Mencari Tauri bundle AppImage (biasanya untuk Linux Auto Update)..."
@@ -244,16 +246,16 @@ release_linux:
     - echo "Membaca signature..."
     - SIGNATURE_TEXT=$(cat "$APPIMAGE_SIG")
 
-    # 2. Upload file `.AppImage.tar.gz` dan `.sig` ke Package Registry GitLab
-    - echo "Mengunggah ${APPIMAGE_TAR} ke GitLab Package Registry..."
+    # 2. Upload file `.AppImage.tar.gz` dan `.sig` ke Package Registry Repo Publik (Menggunakan RELEASE_REPO_TOKEN)
+    - echo "Mengunggah ${APPIMAGE_TAR} ke Public Package Registry..."
     - |
-      curl --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+      curl --header "PRIVATE-TOKEN: ${RELEASE_REPO_TOKEN}" \
            --upload-file "$APPIMAGE_TAR" \
            "${PACKAGE_REGISTRY_URL}/AbsensiTracker-${VERSION}-linux.AppImage.tar.gz"
            
-    - echo "Mengunggah ${APPIMAGE_SIG} ke GitLab Package Registry..."
+    - echo "Mengunggah ${APPIMAGE_SIG} ke Public Package Registry..."
     - |
-      curl --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+      curl --header "PRIVATE-TOKEN: ${RELEASE_REPO_TOKEN}" \
            --upload-file "$APPIMAGE_SIG" \
            "${PACKAGE_REGISTRY_URL}/AbsensiTracker-${VERSION}-linux.AppImage.tar.gz.sig"
 
@@ -266,7 +268,7 @@ release_linux:
         const fs = require('fs');
         const latest = {
           version: '${VERSION}'.replace(/^v/, ''),
-          notes: 'Update minor.',
+          notes: 'Update versi ${VERSION}',
           pub_date: '${DATE_NOW}',
           platforms: {
             'linux-x86_64': {
@@ -274,36 +276,23 @@ release_linux:
               url: '${LINUX_URL}'
             },
             'windows-x86_64': {
-              signature: 'WINDOWS_SIGNATURE_HERE (TAMBAHKAN MANUAL DI GITLAB)',
-              url: 'WINDOWS_MSI_URL_HERE (TAMBAHKAN MANUAL DI GITLAB)'
+              signature: 'WINDOWS_SIGNATURE_HERE (TAMBAHKAN MANUAL ATAU VIA CI WINDOWS)',
+              url: 'WINDOWS_MSI_URL_HERE (TAMBAHKAN MANUAL ATAU VIA CI WINDOWS)'
             }
           }
         };
         fs.writeFileSync('latest.json', JSON.stringify(latest, null, 2));
       "
       
-    - echo "Mengunggah latest.json ke Package Registry..."
-    - |
-      curl --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-           --upload-file latest.json \
-           "${PACKAGE_REGISTRY_URL}/latest.json"
-
-    # 4. Create GitLab Release
-    - echo "Membuat Release di GitLab..."
-    - |
-      curl --request POST --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-           --header "Content-Type: application/json" \
-           --data "{
-             \"name\": \"Release ${VERSION}\",
-             \"tag_name\": \"${VERSION}\",
-             \"description\": \"Rilis Linux update otomatis. Untuk Windows, mohon edit latest.json dan lampirkan manual di menu Releases.\",
-             \"assets\": {
-               \"links\": [
-                 { \"name\": \"latest.json\", \"url\": \"${PACKAGE_REGISTRY_URL}/latest.json\", \"link_type\":\"other\" },
-                 { \"name\": \"Linux AppImage.tar.gz\", \"url\": \"${PACKAGE_REGISTRY_URL}/AbsensiTracker-${VERSION}-linux.AppImage.tar.gz\", \"link_type\":\"package\" }
-               ]
-             }
-           }" \
-           "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases" || echo "Release mungkin sudah ada."
+    # 4. Commit dan Push latest.json ke Git Repository Publik agar bisa diakses statis (Raw URL)
+    - echo "Mempublikasikan latest.json ke repositori rilis publik..."
+    - git clone "https://oauth2:${RELEASE_REPO_TOKEN}@gitlab.ubig.co.id/absensi/absensi-desktop-releases.git" release-repo
+    - cp latest.json release-repo/
+    - cd release-repo
+    - git config user.name "GitLab CI Updater"
+    - git config user.email "ci@ubig.co.id"
+    - git add latest.json
+    - git commit -m "Update latest.json untuk rilis ${VERSION}" || echo "Tidak ada perubahan pada latest.json"
+    - git push origin main
            
-    - echo "=== Selesai! CEK menu RELEASES di GitLab ==="
+    - echo "=== Selesai! Aplikasi rilis berhasil diunggah ke Repo Publik ==="

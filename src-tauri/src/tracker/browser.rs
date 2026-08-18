@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 
+#[cfg(not(target_os = "windows"))]
 pub struct BrowserUrlTracker {
     running: Arc<AtomicBool>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     ext_state: Arc<crate::server::ExtensionState>,
 }
 
+#[cfg(not(target_os = "windows"))]
 impl BrowserUrlTracker {
     pub fn new(ext_state: Arc<crate::server::ExtensionState>) -> Self {
         Self {
@@ -21,6 +23,7 @@ impl BrowserUrlTracker {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl TrackerPlugin for BrowserUrlTracker {
     fn name(&self) -> &'static str {
         "Browser_URL_Tracker"
@@ -44,38 +47,17 @@ impl TrackerPlugin for BrowserUrlTracker {
         let ext_state_clone = self.ext_state.clone();
 
         let handle = std::thread::spawn(move || {
-            #[cfg(target_os = "windows")]
-            unsafe {
-                let _ = windows_sys::Win32::System::Com::CoInitializeEx(
-                    std::ptr::null(),
-                    windows_sys::Win32::System::Com::COINIT_MULTITHREADED as u32
-                );
-            }
-
             let mut last_reported_url = String::new();
 
             while running_clone.load(Ordering::SeqCst) {
-                #[cfg(target_os = "windows")]
-                let mut url_found = get_windows_browser_url();
-                #[cfg(not(target_os = "windows"))]
-                let mut url_found = None;
-
-                // 2. Try Extension socket fallback for both Windows & Linux
-                if url_found.is_none() {
-                    let ext_guard = ext_state_clone.current_url.lock().unwrap();
-                    if let Some(payload) = ext_guard.as_ref() {
-                        // Check if payload is fresh (last 5 seconds)
-                        if let Some(ts) = payload.timestamp {
-                            if (chrono::Local::now() - ts).num_seconds() <= 5 {
-                                url_found = Some(payload.url.clone());
-                            }
-                        }
-                    }
-                }
+                let url_found = crate::tracker::common::browser_extension::poll_extension_url(&ext_state_clone);
 
                 if let Some(url) = url_found {
                     if url != last_reported_url {
-                        let _ = tx_clone.send(TrackerEvent::URLChanged(url.clone()));
+                        let _ = tx_clone.send(TrackerEvent::URLChanged { 
+                            url: url.clone(), 
+                            source: crate::tracker::TrackerSource::Extension 
+                        });
                         last_reported_url = url;
                     }
                 }
@@ -97,69 +79,4 @@ impl TrackerPlugin for BrowserUrlTracker {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn get_windows_browser_url() -> Option<String> {
-    use uiautomation::UIAutomation;
-    use uiautomation::types::UIProperty;
 
-    let automation = UIAutomation::new().ok()?;
-    let root = automation.get_root_element().ok()?;
-    
-    // 1. Try finding by Name (Quickest)
-    let matcher = automation.create_matcher()
-        .from(root.clone())
-        .timeout(200)
-        .depth(8)
-        .name("Address and search bar");
-    
-    if let Ok(element) = matcher.find_first() {
-        if let Ok(v) = element.get_property_value(UIProperty::ValueValue) {
-            let val = v.get_string().unwrap_or_default();
-            if !val.is_empty() {
-                return Some(val);
-            }
-        }
-    }
-
-    // 2. Fallback
-    let all_elements = automation.create_matcher()
-        .from(root.clone())
-        .timeout(500)
-        .depth(20)
-        .find_all();
-
-    if let Ok(elements) = all_elements {
-        for element in &elements {
-            let name = element.get_name().unwrap_or_default();
-            let id = if let Ok(v) = element.get_property_value(UIProperty::AutomationId) {
-                v.get_string().unwrap_or_else(|_| v.to_string())
-            } else {
-                "".to_string()
-            };
-
-            let n_low = name.to_lowercase();
-            let id_low = id.to_lowercase();
-
-            let is_address_bar = id_low == "urlbar-input"
-                || id_low == "urlbar"
-                || id_low == "addressedit61"
-                || id_low == "address-edit-box"
-                || n_low == "search or enter address"
-                || n_low == "address and search bar";
-
-            if is_address_bar {
-                if let Ok(v) = element.get_property_value(UIProperty::ValueValue) {
-                    let mut val = v.get_string().unwrap_or_default();
-                    if val.starts_with("STRING(") && val.ends_with(")") {
-                        val = val.trim_start_matches("STRING(").trim_end_matches(')').to_string();
-                    }
-                    if !val.is_empty() && (val.contains(".") || val.contains("://")) {
-                        return Some(val);
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}

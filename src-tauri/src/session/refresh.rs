@@ -1,5 +1,6 @@
 use crate::AppState;
 use crate::logging::log_event;
+use crate::persistence::VaultManager;
 use std::sync::Arc;
 use tauri::State;
 
@@ -7,18 +8,13 @@ pub async fn get_valid_token_or_refresh(state: &AppState) -> Result<String, Stri
     // 1. Check in-memory token and its expiry
     let mut auth_guard = state.auth_token.lock().await;
     
-    // Read LocalState
+    // Read VaultManager instead of LocalState
     let (refresh_token, expires_at) = {
-        let p_lock = state.persistence.lock().await;
-        if let Some(pm) = p_lock.as_ref() {
-            if let Some(ls) = pm.load_state() {
-                (ls.refresh_token, ls.token_expires_at)
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        }
+        let r = VaultManager::get_token("refresh_token").ok();
+        let e = VaultManager::get_token("token_expires_at")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok());
+        (r, e)
     };
 
     let now = chrono::Utc::now().timestamp();
@@ -38,14 +34,9 @@ pub async fn get_valid_token_or_refresh(state: &AppState) -> Result<String, Stri
         if let Some(tok) = auth_guard.as_ref() {
             return Ok(tok.clone());
         }
-        let p_lock = state.persistence.lock().await;
-        if let Some(pm) = p_lock.as_ref() {
-            if let Some(ls) = pm.load_state() {
-                if let Some(tok) = ls.auth_token {
-                    *auth_guard = Some(tok.clone());
-                    return Ok(tok);
-                }
-            }
+        if let Ok(tok) = VaultManager::get_token("auth_token") {
+            *auth_guard = Some(tok.clone());
+            return Ok(tok);
         }
         return Err("Offline and no cached auth token".to_string());
     }
@@ -63,15 +54,12 @@ pub async fn get_valid_token_or_refresh(state: &AppState) -> Result<String, Stri
                     // Update memory
                     *auth_guard = Some(new_access.to_string());
                     
-                    // Update persistence
-                    let p_lock = state.persistence.lock().await;
-                    if let Some(pm) = p_lock.as_ref() {
-                        let mut ls = pm.load_state().unwrap_or_default();
-                        ls.auth_token = Some(new_access.to_string());
-                        ls.refresh_token = new_refresh.map(|r| r.to_string());
-                        ls.token_expires_at = Some(new_expires_at);
-                        pm.save_state(&ls);
+                    // Save sensitive tokens to Vault
+                    let _ = VaultManager::save_token("auth_token", new_access);
+                    if let Some(r_token) = new_refresh {
+                        let _ = VaultManager::save_token("refresh_token", r_token);
                     }
+                    let _ = VaultManager::save_token("token_expires_at", &new_expires_at.to_string());
                     
                     log_event("Session refreshed successfully.");
                     return Ok(new_access.to_string());
@@ -120,7 +108,7 @@ pub async fn get_session(state: State<'_, Arc<AppState>>) -> Result<serde_json::
             let p_lock = state.persistence.lock().await;
             if let Some(pm) = p_lock.as_ref() {
                 if let Some(ls) = pm.load_state() {
-                    if ls.auth_token.is_some() {
+                    if VaultManager::get_token("auth_token").is_ok() {
                         return Ok(serde_json::json!({
                             "authenticated": true,
                             "user": {

@@ -7,6 +7,7 @@ mod supabase;
 mod tracking;
 mod tracker;
 mod persistence;
+mod crypto;
 
 pub mod startup;
 pub mod session;
@@ -32,8 +33,23 @@ fn get_activity(counter: State<'_, Arc<ActivityCounter>>) -> serde_json::Value {
 }
 
 #[tauri::command]
+fn get_is_tracking(state: State<'_, Arc<AppState>>) -> bool {
+    state.is_tracking.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
 fn get_timer_seconds(state: State<'_, Arc<AppState>>) -> i32 {
     state.timer_seconds.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn get_realtime_seconds(
+    state: State<'_, Arc<AppState>>,
+    counter: State<'_, Arc<ActivityCounter>>
+) -> i32 {
+    let saved = state.timer_seconds.load(Ordering::SeqCst);
+    let running = counter.tracked_seconds_since_sync.load(Ordering::SeqCst);
+    saved + running
 }
 
 #[tauri::command]
@@ -68,6 +84,35 @@ fn get_session_type() -> String {
 #[tauri::command]
 fn get_diagnostics() -> String {
     tracker::get_diagnostics_report()
+}
+
+/// Query status extension dari frontend (PreferencesModal, onboarding modal, dll).
+/// Membaca langsung dari ExtensionState — tidak perlu network call ke server.
+#[tauri::command]
+fn check_extension_status(state: State<'_, Arc<ExtensionState>>) -> serde_json::Value {
+    let tokens = state.pairing_tokens.lock().unwrap();
+    let paired = !tokens.is_empty();
+    let paired_count = tokens.len();
+    drop(tokens);
+    let (last_url, last_seen_secs_ago) = {
+        let guard = state.current_url.lock().unwrap();
+        if let Some(payload) = guard.as_ref() {
+            let url = payload.url.clone();
+            let secs_ago = payload.timestamp
+                .map(|ts| (chrono::Local::now() - ts).num_seconds())
+                .unwrap_or(-1);
+            (Some(url), Some(secs_ago))
+        } else {
+            (None, None)
+        }
+    };
+
+    serde_json::json!({
+        "paired": paired,
+        "paired_count": paired_count,
+        "last_url": last_url,
+        "last_seen_secs_ago": last_seen_secs_ago,
+    })
 }
 
 #[tauri::command]
@@ -118,6 +163,13 @@ async fn set_active_org(
     counter: State<'_, Arc<ActivityCounter>>,
     handle: tauri::AppHandle,
 ) -> Result<i64, String> {
+    // Pastikan tidak ada reset harian yang ketinggalan sebelum baca live_secs
+    let did_reset = crate::sync::scheduler::check_and_reset_if_new_day(state.inner(), &handle).await;
+
+    let previous_org_id = state.organization_id.load(Ordering::SeqCst);
+    let is_same_org = previous_org_id != 0 && previous_org_id == org_id;
+    let live_secs = state.timer_seconds.load(Ordering::SeqCst); // dijamin 0 kalau memang baru ganti hari
+
     let token = get_valid_token_or_refresh(state.inner()).await?;
     let user_id = {
         let guard = state.user_id.lock().await;
@@ -146,14 +198,27 @@ async fn set_active_org(
         );
     }
 
-    // Load local cache seconds for that org
+    if !is_same_org {
+        counter.tracked_seconds_since_sync.store(0, Ordering::SeqCst);
+    }
+
     let cached_secs = crate::sync::rpc::get_cached_org_seconds(&state, &user_id, org_id).await;
     if let Some(secs) = current_seconds {
-        let final_secs = std::cmp::max(secs, cached_secs);
+        // Abaikan nilai basi dari frontend kalau baru saja ganti hari
+        let effective_secs = if did_reset { 0 } else { secs };
+        let final_secs = if is_same_org {
+            live_secs.max(effective_secs).max(cached_secs)
+        } else {
+            cached_secs
+        };
         state.timer_seconds.store(final_secs, Ordering::SeqCst);
     } else {
         let stats_opt = state.supabase.get_org_stats(&token, m_id, org_id).await.ok();
-        let final_secs = std::cmp::max(stats_opt.unwrap_or(0), cached_secs);
+        let final_secs = if is_same_org {
+            live_secs.max(stats_opt.unwrap_or(0)).max(cached_secs)
+        } else {
+            stats_opt.unwrap_or(0).max(cached_secs)
+        };
         state.timer_seconds.store(final_secs, Ordering::SeqCst);
     }
     
@@ -169,10 +234,23 @@ async fn toggle_tracking(
     counter: State<'_, Arc<ActivityCounter>>,
     handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    if enable {
+        let current_project_id = state.project_id.load(Ordering::SeqCst);
+        let current_org_id = state.organization_id.load(Ordering::SeqCst);
+        if current_project_id == 0 || current_org_id == 0 {
+            return Err("Cannot start tracking: No organization or project selected.".into());
+        }
+    }
+
     state.is_tracking.store(enable, Ordering::SeqCst);
     counter.is_tracking.store(enable, Ordering::SeqCst);
     
     if !enable {
+        let pending_delta = counter.tracked_seconds_since_sync.swap(0, Ordering::SeqCst);
+        if pending_delta > 0 {
+            state.timer_seconds.fetch_add(pending_delta, Ordering::SeqCst);
+        }
+
         let old_member_id = state.member_id.load(Ordering::SeqCst);
         let old_project_id = state.project_id.load(Ordering::SeqCst);
         let p_opt = if old_project_id != 0 { Some(old_project_id) } else { None };
@@ -199,29 +277,40 @@ async fn handle_idle_result(
     counter: State<'_, Arc<ActivityCounter>>,
 ) -> Result<(), String> {
     state.is_idle_dialog_open.store(false, Ordering::SeqCst);
-    let idle_secs = state.saved_idle_seconds.swap(0, Ordering::SeqCst);
+    let pre_threshold_idle = state.saved_idle_seconds.swap(0, Ordering::SeqCst);
+    let extra_idle = state.dialog_open_extra_seconds.swap(0, Ordering::SeqCst);
+    let total_idle_secs = pre_threshold_idle + extra_idle;
     counter.idle_seconds.store(0, Ordering::SeqCst);
-    
-    log_event(&format!("Idle result: '{}', saved idle duration: {}s", result, idle_secs));
-    
+
+    log_event(&format!(
+        "Idle result: '{}', pre-threshold: {}s, extra: {}s, total: {}s",
+        result, pre_threshold_idle, extra_idle, total_idle_secs
+    ));
+
     match result.as_str() {
-        "keep" => { log_event(&format!("Idle time ({}s) kept.", idle_secs)); }
-        "discard" => {
-            log_event(&format!("Idle time discarded (-{}s). Stopping timer.", idle_secs));
-            let current = state.timer_seconds.load(Ordering::SeqCst);
-            state.timer_seconds.store(current.saturating_sub(idle_secs), Ordering::SeqCst);
+        "keep" => {
+            // Bagian pre-threshold sudah otomatis kehitung sebelumnya, jangan ditambah lagi.
+            // Cuma bagian "extra" (selama dialog kebuka, yang di-freeze) yang perlu ditambahkan.
+            state.timer_seconds.fetch_add(extra_idle, Ordering::SeqCst);
+        }
+        "stop" => {
+            // Sama seperti "keep" (radio = keep idle time), cuma tombolnya "stop".
+            state.timer_seconds.fetch_add(extra_idle, Ordering::SeqCst);
             state.is_tracking.store(false, Ordering::SeqCst);
             counter.is_tracking.store(false, Ordering::SeqCst);
+        }
+        "discard_resume" => {
+            // Cuma bagian pre-threshold yang perlu dikurangi (yang "extra" memang belum
+            // pernah ditambahkan ke timer_seconds sama sekali, jadi tidak perlu dikurangi lagi).
+            let current = state.timer_seconds.load(Ordering::SeqCst);
+            state.timer_seconds.store(current.saturating_sub(pre_threshold_idle), Ordering::SeqCst);
 
-            let token = {
-                let guard = state.auth_token.lock().await;
-                guard.clone()
-            };
+            let token = { let guard = state.auth_token.lock().await; guard.clone() };
             let member_id = state.member_id.load(Ordering::SeqCst);
             if let Some(t) = token {
                 if member_id != 0 {
                     let end_time = chrono::Utc::now();
-                    let start_time = end_time - chrono::Duration::seconds(idle_secs as i64);
+                    let start_time = end_time - chrono::Duration::seconds(total_idle_secs as i64);
                     let sb = state.supabase.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = sb.rollback_idle_time(&t, member_id, start_time, end_time).await;
@@ -229,10 +318,24 @@ async fn handle_idle_result(
                 }
             }
         }
-        "stop" => {
-            log_event("Timer stopped due to idle.");
+        "discard" => {
+            let current = state.timer_seconds.load(Ordering::SeqCst);
+            state.timer_seconds.store(current.saturating_sub(pre_threshold_idle), Ordering::SeqCst);
             state.is_tracking.store(false, Ordering::SeqCst);
             counter.is_tracking.store(false, Ordering::SeqCst);
+
+            let token = { let guard = state.auth_token.lock().await; guard.clone() };
+            let member_id = state.member_id.load(Ordering::SeqCst);
+            if let Some(t) = token {
+                if member_id != 0 {
+                    let end_time = chrono::Utc::now();
+                    let start_time = end_time - chrono::Duration::seconds(total_idle_secs as i64);
+                    let sb = state.supabase.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = sb.rollback_idle_time(&t, member_id, start_time, end_time).await;
+                    });
+                }
+            }
         }
         _ => {}
     }
@@ -256,9 +359,10 @@ pub fn run() {
 
     let supabase_client = Arc::new(SupabaseClient::new(supabase_url, supabase_key));
 
-    let extension_state = Arc::new(ExtensionState {
-        current_url: std::sync::Mutex::new(None),
-    });
+    // ExtensionState diinisialisasi kosong;
+    // token dari disk di-load di setup block setelah PersistenceManager ready.
+    let extension_state = Arc::new(ExtensionState::new());
+
 
     let app_state = Arc::new(AppState {
         supabase: supabase_client.clone(),
@@ -275,19 +379,21 @@ pub fn run() {
         last_metric_sync: tokio::sync::Mutex::new(chrono::Utc::now()),
         is_idle_dialog_open: std::sync::atomic::AtomicBool::new(false),
         saved_idle_seconds: std::sync::atomic::AtomicI32::new(0),
+        dialog_open_extra_seconds: std::sync::atomic::AtomicI32::new(0),
         minimize_to_tray: std::sync::atomic::AtomicBool::new(true),
         slot_seconds_sent: std::sync::Mutex::new(std::collections::HashMap::new()),
         tracker_manager: std::sync::Mutex::new(None),
         is_quitting: std::sync::atomic::AtomicBool::new(false),
+        idle_threshold_seconds: std::sync::atomic::AtomicI32::new(300),
     });
 
     let counter = Arc::new(ActivityCounter::new());
 
     start_tracking(counter.clone(), extension_state.clone(), app_state.clone());
-    start_server(extension_state.clone());
+    // CATATAN: start_server() dipindah ke dalam .setup() block (lihat di bawah),
+    // dipanggil SETELAH token di-load dari disk untuk menghilangkan startup race.
 
-    let gitlab_token = std::env::var("GITLAB_TOKEN").unwrap_or_default();
-
+    let ext_state_for_setup = extension_state.clone();
     let app_state_setup = app_state.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -298,12 +404,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .plugin(
-            tauri_plugin_updater::Builder::new()
-                .header("Private-Token", gitlab_token)
-                .unwrap()
-                .build(),
-        )
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state.clone())
         .manage(counter.clone())
         .manage(extension_state)
@@ -335,6 +436,50 @@ pub fn run() {
             app_state_setup.minimize_to_tray.store(ls.minimize_to_tray, Ordering::SeqCst);
             supabase_client.clone().start_heartbeat();
 
+            // --- Load pairing tokens dari disk ke ExtensionState ---
+            {
+                let ext_state_setup = app.state::<Arc<ExtensionState>>();
+
+                // Load Vec<String> dari disk (empty kalau belum pernah pair atau migrasi awal)
+                let saved_tokens = ls.extension_pairing_tokens.clone();
+                if !saved_tokens.is_empty() {
+                    // PENTING: assignment (overwrite) ini aman HANYA karena start_server()
+                    // belum dipanggil saat titik ini — pairing_tokens dijamin masih kosong.
+                    // Kalau start_server() dipindah ke posisi lain (sebelum baris ini),
+                    // ganti menjadi pola merge untuk hindari race yang sama:
+                    //   let mut tokens = ext_state_setup.pairing_tokens.lock().unwrap();
+                    //   for t in &saved_tokens { if !tokens.contains(t) { tokens.push(t.clone()); } }
+                    *ext_state_setup.pairing_tokens.lock().unwrap() = saved_tokens.clone();
+                    log_event(&format!("[server] Loaded {} pairing token(s) from disk.", saved_tokens.len()));
+                }
+
+                // Pasang persist callback: dipanggil server.rs saat /pair atau /unpair selesai.
+                // Menerima Vec<String> lengkap — bukan satu token — langsung dump ke disk.
+                // Menggunakan tokio::spawn (fire-and-forget) karena callback dipanggil
+                // dari thread server (bukan async), menghindari deadlock.
+                let pm_arc = app.state::<Arc<ExtensionState>>();
+                let app_state_for_persist = app_state_setup.clone();
+                *pm_arc.persist_token_fn.lock().unwrap() = Some(Box::new(move |tokens: Vec<String>| {
+                    let app_state_c = app_state_for_persist.clone();
+                    let tokens_c = tokens.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let pm_guard = app_state_c.persistence.lock().await;
+                        if let Some(pm) = pm_guard.as_ref() {
+                            let mut current_state = pm.load_state().unwrap_or_default();
+                            current_state.extension_pairing_tokens = tokens_c;
+                            pm.save_state(&current_state);
+                        }
+                    });
+                }));
+            }
+
+            // Server start di sini — SETELAH pairing_tokens terisi dari disk di atas.
+            // start_server() non-blocking: spawn thread sendiri dan langsung return.
+            // Urutan ini menghilangkan jendela race antara server listen dan token populated.
+            // Jika load_state() gagal (disk error) → tokens kosong → server start dengan
+            // state "belum paired" (sama dengan fresh install) — server TETAP selalu start.
+            start_server(ext_state_for_setup);
+
             {
                 let mut p_lock = app_state_setup.persistence.blocking_lock();
                 *p_lock = Some(pm);
@@ -347,9 +492,17 @@ pub fn run() {
                 crate::sync::scheduler::start_sync_loop(sync_state, sync_counter, sync_handle).await;
             });
 
-            let ss_state = app_state_setup.clone();
+            // Loop khusus cek ganti hari, independen dari network backoff
+            let midnight_state = app_state_setup.clone();
+            let midnight_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                crate::sync::scheduler::start_screenshot_loop(ss_state).await;
+                crate::sync::scheduler::start_midnight_check_loop(midnight_state, midnight_handle).await;
+            });
+
+            let ss_state = app_state_setup.clone();
+            let ss_counter = counter.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::sync::scheduler::start_screenshot_loop(ss_state, ss_counter).await;
             });
 
             let cleanup_state = app_state_setup.clone();
@@ -443,6 +596,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_activity,
+            get_is_tracking,
             crate::sync::rpc::clear_local_cache,
             take_screenshot,
             get_logs,
@@ -451,10 +605,12 @@ pub fn run() {
             set_active_ids,
             set_active_org,
             get_timer_seconds,
+            get_realtime_seconds,
             handle_idle_result,
             quit_app,
             get_session_type,
             get_diagnostics,
+            check_extension_status,
             crate::session::auth::login,
             crate::session::auth::logout,
             crate::session::refresh::get_session,

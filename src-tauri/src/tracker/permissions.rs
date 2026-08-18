@@ -7,13 +7,21 @@ pub struct SystemCapabilities {
     pub session: String,                 // "x11", "wayland", "windows", "macos", "unknown"
     pub desktop: String,                 // "gnome", "kde", "sway", "hyprland", "xfce", "other", "windows", "macos"
     pub portal_available: bool,
-    pub gnome_idle_available: bool,
+    pub gnome_shell_screenshot_available: bool, // org.gnome.Shell.Screenshot service (separate from IdleMonitor)
+    pub gnome_idle_available: bool,            // org.gnome.Mutter.IdleMonitor service
     pub screensaver_available: bool,
     pub evdev_available: bool,
     pub evdev_permission: bool,
     pub active_window_supported: bool,   // true for Windows/X11
     pub screenshot_supported: bool,
     pub browser_extension_connected: bool,
+    // Wayland compositor-specific capabilities
+    pub hyprland_available: bool,        // Hyprland IPC (HYPRLAND_INSTANCE_SIGNATURE env)
+    pub sway_available: bool,            // Sway IPC (SWAYSOCK env)
+    pub xdotool_available: bool,         // xdotool binary (XWayland fallback for GNOME/KDE)
+    pub kwin_dbus_available: bool,       // org.kde.KWin D-Bus service
+    pub atspi_bus_available: bool,       // org.a11y.Bus
+    pub atspi_enabled: bool,             // org.a11y.Status.IsEnabled
 }
 
 static CAPABILITIES: OnceLock<SystemCapabilities> = OnceLock::new();
@@ -29,6 +37,7 @@ fn detect_capabilities() -> SystemCapabilities {
         session: "unknown".to_string(),
         desktop: "other".to_string(),
         portal_available: false,
+        gnome_shell_screenshot_available: false,
         gnome_idle_available: false,
         screensaver_available: false,
         evdev_available: false,
@@ -36,6 +45,12 @@ fn detect_capabilities() -> SystemCapabilities {
         active_window_supported: false,
         screenshot_supported: false,
         browser_extension_connected: false,
+        hyprland_available: false,
+        sway_available: false,
+        xdotool_available: false,
+        kwin_dbus_available: false,
+        atspi_bus_available: false,
+        atspi_enabled: false,
     };
 
     #[cfg(target_os = "windows")]
@@ -89,10 +104,21 @@ fn detect_capabilities() -> SystemCapabilities {
         if caps.session == "x11" {
             caps.active_window_supported = true;
         } else {
-            // Under Wayland, active window is limited unless compositor-specific protocols are exposed
-            caps.active_window_supported = false;
+            // Wayland: supported via compositor-specific methods (detected below)
+            caps.active_window_supported = true;
         }
 
+        // 3b. Wayland compositor-specific capability detection
+        if caps.session == "wayland" {
+            // Hyprland: check HYPRLAND_INSTANCE_SIGNATURE env var
+            caps.hyprland_available = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok();
+
+            // Sway: check SWAYSOCK env var
+            caps.sway_available = std::env::var("SWAYSOCK").is_ok();
+
+            // xdotool: fallback for XWayland-based apps on GNOME/KDE
+            caps.xdotool_available = is_command_available("xdotool");
+        }
         // 4. Test D-Bus Services (Portal, Mutter Idle, ScreenSaver)
         // Execute D-Bus probes within 1-second timeout limits
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -109,7 +135,18 @@ fn detect_capabilities() -> SystemCapabilities {
                         caps.portal_available = true;
                     }
 
-                    // Check Mutter Idle Monitor
+                    // Check org.gnome.Shell.Screenshot (GNOME Shell screenshot service)
+                    if conn.call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "NameHasOwner",
+                        &("org.gnome.Shell.Screenshot",),
+                    ).await.map(|r: zbus::message::Message| r.body().deserialize::<bool>().unwrap_or(false)).unwrap_or(false) {
+                        caps.gnome_shell_screenshot_available = true;
+                    }
+
+                    // Check Mutter Idle Monitor (separate from Shell.Screenshot)
                     if conn.call_method(
                         Some("org.freedesktop.DBus"),
                         "/org/freedesktop/DBus",
@@ -129,6 +166,47 @@ fn detect_capabilities() -> SystemCapabilities {
                         &("org.freedesktop.ScreenSaver",),
                     ).await.map(|r: zbus::message::Message| r.body().deserialize::<bool>().unwrap_or(false)).unwrap_or(false) {
                         caps.screensaver_available = true;
+                    }
+
+                    // Check org.kde.KWin (KDE Plasma Wayland)
+                    if conn.call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "NameHasOwner",
+                        &("org.kde.KWin",),
+                    ).await.map(|r: zbus::message::Message| r.body().deserialize::<bool>().unwrap_or(false)).unwrap_or(false) {
+                        caps.kwin_dbus_available = true;
+                    }
+
+                    // Check org.a11y.Bus (AT-SPI Bus)
+                    if conn.call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "NameHasOwner",
+                        &("org.a11y.Bus",),
+                    ).await.map(|r: zbus::message::Message| r.body().deserialize::<bool>().unwrap_or(false)).unwrap_or(false) {
+                        caps.atspi_bus_available = true;
+                        
+                        // Check IsEnabled on session bus
+                        if let Ok(reply) = conn.call_method(
+                            Some("org.a11y.Bus"),
+                            "/org/a11y/bus",
+                            Some("org.freedesktop.DBus.Properties"),
+                            "Get",
+                            &("org.a11y.Status", "IsEnabled"),
+                        ).await {
+                            if let Ok(val) = reply.body().deserialize::<zbus::zvariant::OwnedValue>() {
+                                if let Ok(status) = bool::try_from(val) {
+                                    // KEPUTUSAN v1: kalau IsEnabled=false, fallback diam-diam ke window title,
+                                    // TIDAK ada UI instruksi manual enable AT-SPI ke user. Ini scope yang sengaja
+                                    // ditunda — pertimbangkan untuk v2 kalau data menunjukkan banyak device
+                                    // yang AT-SPI-nya available tapi disabled.
+                                    caps.atspi_enabled = status;
+                                }
+                            }
+                        }
                     }
                 }
             }).await;
@@ -151,8 +229,8 @@ fn detect_capabilities() -> SystemCapabilities {
         }
 
         // 6. Check Screenshot Support
-        caps.screenshot_supported = caps.portal_available 
-            || caps.gnome_idle_available // Gnome screenshot shares services
+        caps.screenshot_supported = caps.portal_available
+            || caps.gnome_shell_screenshot_available
             || is_command_available("grim")
             || is_command_available("gnome-screenshot")
             || is_command_available("spectacle")
@@ -160,16 +238,15 @@ fn detect_capabilities() -> SystemCapabilities {
     }
 
     log_event(&format!(
-        "Permissions Report: [Session={}] [DE={}] [Portal={}] [MutterIdle={}] [ScreenSaver={}] [evdevAvailable={}] [evdevPermission={}] [ActiveWinSupported={}] [ScreenshotSupported={}]",
-        caps.session,
-        caps.desktop,
-        caps.portal_available,
-        caps.gnome_idle_available,
-        caps.screensaver_available,
-        caps.evdev_available,
-        caps.evdev_permission,
-        caps.active_window_supported,
-        caps.screenshot_supported
+        "Permissions Report: [Session={}] [DE={}] [Portal={}] [GnomeShellScreenshot={}] [MutterIdle={}] [ScreenSaver={}] [evdevAvailable={}] [evdevPermission={}] [ActiveWinSupported={}] [ScreenshotSupported={}] [Hyprland={}] [Sway={}] [xdotool={}] [KWin={}] [AtSpiBus={}] [AtSpiEnabled={}]",
+        caps.session, caps.desktop,
+        caps.portal_available, caps.gnome_shell_screenshot_available,
+        caps.gnome_idle_available, caps.screensaver_available,
+        caps.evdev_available, caps.evdev_permission,
+        caps.active_window_supported, caps.screenshot_supported,
+        caps.hyprland_available, caps.sway_available,
+        caps.xdotool_available, caps.kwin_dbus_available,
+        caps.atspi_bus_available, caps.atspi_enabled,
     ));
 
     caps

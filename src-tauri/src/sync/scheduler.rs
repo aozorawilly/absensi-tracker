@@ -9,9 +9,6 @@ use std::sync::atomic::Ordering;
 use chrono::Timelike;
 use tauri::{AppHandle, Emitter};
 
-fn today_local() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
 
 pub async fn save_local_timer_state(state: &Arc<AppState>) {
     let timer_val = state.timer_seconds.load(Ordering::SeqCst);
@@ -20,7 +17,6 @@ pub async fn save_local_timer_state(state: &Arc<AppState>) {
     let p_lock = state.persistence.lock().await;
     if let Some(pm) = p_lock.as_ref() {
         let mut ls = pm.load_state().unwrap_or_default();
-        ls.last_update_date = today_local();
         
         let user_id_guard = state.user_id.lock().await;
         if let Some(uid) = user_id_guard.as_ref() {
@@ -62,18 +58,22 @@ pub async fn perform_sync_with_context(
     let is_tracking = state.is_tracking.load(Ordering::SeqCst);
     
     // Scoped Idle prompt trigger
-    if is_tracking && idle_secs >= 1200 {
-        let is_open = state.is_idle_dialog_open.load(Ordering::SeqCst);
+    let is_open = state.is_idle_dialog_open.load(Ordering::SeqCst);
+
+    if is_open {
+        // Tampilkan TOTAL (pre-threshold + tambahan selama dialog kebuka) ke user,
+        // tapi kedua komponen ini disimpan terpisah di backend untuk kalkulasi nanti.
+        let pre_threshold = state.saved_idle_seconds.load(Ordering::SeqCst);
+        let extra = state.dialog_open_extra_seconds.load(Ordering::SeqCst);
+        let idle_mins = (pre_threshold + extra) / 60;
+        let _ = handle.emit("update-idle-time", idle_mins);
+    } else if is_tracking && idle_secs >= state.idle_threshold_seconds.load(Ordering::SeqCst) {
+        // Pertama kali nyebrang threshold: buka dialog, seed nilai awal counter
+        state.is_idle_dialog_open.store(true, Ordering::SeqCst);
+        state.saved_idle_seconds.store(idle_secs, Ordering::SeqCst); // seed: durasi pre-threshold
+        state.dialog_open_extra_seconds.store(0, Ordering::SeqCst);  // reset: mulai dari 0
         let idle_mins = idle_secs / 60;
-        
-        if !is_open {
-            state.is_idle_dialog_open.store(true, Ordering::SeqCst);
-            state.saved_idle_seconds.store(idle_secs, Ordering::SeqCst);
-            crate::notifications::dispatch_idle_alert(handle, idle_mins);
-        } else {
-            state.saved_idle_seconds.store(idle_secs, Ordering::SeqCst);
-            let _ = handle.emit("update-idle-time", idle_mins);
-        }
+        crate::notifications::dispatch_idle_alert(handle, idle_mins);
     }
 
     let token = match get_valid_token_or_refresh(state).await {
@@ -141,6 +141,8 @@ pub async fn perform_sync_with_context(
                 }
             };
 
+            const SNAP_DOWN_TOLERANCE_SECONDS: i32 = 30;
+
             // Safe Snapping Logic
             if is_tracking || !queue_is_empty {
                 if total > current {
@@ -149,13 +151,70 @@ pub async fn perform_sync_with_context(
                     log_event(&format!("Timer snapped to larger server total: {}s (was {}s)", total, current));
                 }
             } else {
-                if total != current {
+                if total > current {
                     state.timer_seconds.store(total, Ordering::SeqCst);
                     save_local_timer_state(state).await;
-                    log_event(&format!("Timer snapped to authoritative server total: {}s (was {}s)", total, current));
+                    log_event(&format!("Timer snapped to larger authoritative server total: {}s (was {}s)", total, current));
+                } else if current.saturating_sub(total) > SNAP_DOWN_TOLERANCE_SECONDS {
+                    // Cuma koreksi ke bawah kalau selisihnya signifikan (>30 detik) —
+                    // selisih kecil dianggap lag pemrosesan server yang wajar, bukan bug,
+                    // dan tidak boleh menimpa nilai lokal yang sudah benar.
+                    state.timer_seconds.store(total, Ordering::SeqCst);
+                    save_local_timer_state(state).await;
+                    log_event(&format!("Timer snapped DOWN to server total (significant drift): {}s (was {}s)", total, current));
                 }
             }
         }
+    }
+}
+
+/// Cek apakah tanggal lokal sudah berganti sejak update terakhir. Kalau iya,
+/// reset timer ke 0 dan emit event ke frontend. Return `true` kalau reset terjadi.
+/// Fungsi ini idempotent dan aman dipanggil bersamaan dari berbagai tempat.
+pub async fn check_and_reset_if_new_day(state: &Arc<AppState>, handle: &AppHandle) -> bool {
+    let now_local = chrono::Local::now();
+    let today = now_local.format("%Y-%m-%d").to_string();
+
+    let mut should_reset = false;
+    let mut last_date_str = String::new();
+
+    if let Some(pm) = state.persistence.lock().await.as_ref() {
+        if let Some(ls) = pm.load_state() {
+            if ls.last_update_date != today {
+                should_reset = true;
+                last_date_str = ls.last_update_date.clone();
+            }
+        }
+    }
+
+    if should_reset {
+        log_event(&format!("Midnight detected ({} -> {}). Resetting timer.", last_date_str, today));
+        state.timer_seconds.store(0, Ordering::SeqCst);
+        state.slot_seconds_sent.lock().unwrap().clear();
+        save_local_timer_state(state).await;
+
+        if let Some(pm) = state.persistence.lock().await.as_ref() {
+            let mut ls = pm.load_state().unwrap_or_default();
+            ls.last_update_date = today.clone();
+            pm.save_state(&ls);
+        }
+
+        // Kabari frontend secara aktif, jangan cuma nunggu di-poll
+        let _ = handle.emit("midnight-reset", ());
+        log_event("Emitted 'midnight-reset' event to frontend.");
+    }
+
+    should_reset
+}
+
+/// Loop khusus untuk mendeteksi pergantian hari, independen dari sync loop
+/// (yang intervalnya bisa membesar karena backoff jaringan). Interval tetap
+/// 30 detik supaya reset selalu terjadi mendekati real-time, terlepas dari
+/// kondisi koneksi.
+pub async fn start_midnight_check_loop(state: Arc<AppState>, handle: AppHandle) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        check_and_reset_if_new_day(&state, &handle).await;
     }
 }
 
@@ -164,21 +223,13 @@ pub async fn start_sync_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>
 
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(backoff_seconds)).await;
-        let now_local = chrono::Local::now();
 
-        if let Some(_pm) = state.persistence.lock().await.as_ref() {
-            let last_stored = _pm.load_state();
-            if let Some(ls) = last_stored {
-                let today = now_local.format("%Y-%m-%d").to_string();
-                if ls.last_update_date != today {
-                    log_event(&format!("Midnight detected ({} -> {}). Resetting timer.", ls.last_update_date, today));
-                    state.timer_seconds.store(0, Ordering::SeqCst);
-                    state.slot_seconds_sent.lock().unwrap().clear();
-                    save_local_timer_state(&state).await;
-                }
-            }
-        }
+        // Gunakan helper terpusat — termasuk emit "midnight-reset" ke frontend
+        check_and_reset_if_new_day(&state, &handle).await;
+
         perform_sync(&state, &counter, &handle).await;
+
+
 
         let mut anything_flushed = false;
         
@@ -223,7 +274,7 @@ pub async fn start_cleanup_loop(state: Arc<AppState>) {
     }
 }
 
-pub async fn start_screenshot_loop(state: Arc<AppState>) {
+pub async fn start_screenshot_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>) {
     let mut pending_shots: Vec<chrono::DateTime<chrono::Local>> = Vec::new();
     let mut current_block_start: Option<chrono::DateTime<chrono::Local>> = None;
     let mut cached_settings: Option<crate::models::ScreenshotSetting> = None;
@@ -239,7 +290,11 @@ pub async fn start_screenshot_loop(state: Arc<AppState>) {
             let member_id = state.member_id.load(Ordering::SeqCst);
             let org_id = state.organization_id.load(Ordering::SeqCst);
 
-            if is_tracking && member_id != 0 && org_id != 0 {
+            let idle_secs = counter.idle_seconds.load(Ordering::SeqCst);
+            let dialog_open = state.is_idle_dialog_open.load(Ordering::SeqCst);
+            let is_currently_idle = dialog_open || idle_secs >= state.idle_threshold_seconds.load(Ordering::SeqCst);
+
+            if is_tracking && !is_currently_idle && member_id != 0 && org_id != 0 {
                 let now = chrono::Local::now();
                 let block_minute = (now.minute() / 10) * 10;
                 let block_start = now.with_minute(block_minute).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap();
@@ -247,10 +302,19 @@ pub async fn start_screenshot_loop(state: Arc<AppState>) {
                 if current_block_start != Some(block_start) || cached_settings.is_none() {
                     if let Ok(settings) = state.supabase.get_screenshot_settings(&token, member_id, org_id).await {
                         cached_settings = Some(settings.clone());
+
+                        // --- Refresh idle threshold (same 10-min cadence, no extra DB cost) ---
+                        if let Ok(threshold) = state.supabase.get_idle_timeout_setting(&token, member_id, org_id).await {
+                            let prev = state.idle_threshold_seconds.swap(threshold, Ordering::SeqCst);
+                            if prev != threshold {
+                                log_event(&format!("Idle threshold updated: {}s -> {}s", prev, threshold));
+                            }
+                        }
+
                         if settings.is_enabled {
                             current_block_start = Some(block_start);
                             pending_shots.clear();
-                            
+
                             if settings.frequency_seconds > 0 {
                                 let count = 600 / settings.frequency_seconds;
                                 let mut schedule_count = 0;
@@ -291,6 +355,7 @@ pub async fn start_screenshot_loop(state: Arc<AppState>) {
                         }
                     }
                 }
+
 
                 if let Some(settings) = &cached_settings {
                     if settings.is_enabled {

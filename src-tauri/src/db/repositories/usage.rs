@@ -11,7 +11,9 @@ pub enum OfflineUsageRecord {
 pub struct OfflineUsageRow {
     pub uuid: String,
     pub record: OfflineUsageRecord,
+    #[allow(dead_code)]
     pub status: String,
+    #[allow(dead_code)]
     pub retry_count: i32,
 }
 

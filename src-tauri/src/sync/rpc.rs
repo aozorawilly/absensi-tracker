@@ -160,7 +160,8 @@ pub async fn create_task(
         let guard = state.user_id.lock().await;
         guard.clone().ok_or("Not authenticated")?
     };
-    state.supabase.create_task(&token, &name, project_id, &user_id).await
+    let member_id = state.member_id.load(std::sync::atomic::Ordering::SeqCst);
+    state.supabase.create_task(&token, &name, project_id, &user_id, member_id).await
 }
 
 #[tauri::command]

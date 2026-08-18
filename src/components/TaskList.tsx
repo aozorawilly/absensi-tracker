@@ -1,41 +1,33 @@
 import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { TaskModel } from "../types";
 import { ask, message } from "@tauri-apps/plugin-dialog";
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 
-interface Task {
-    id: number;
-    name: string;
-    is_completed?: boolean;
-    status_name?: string;
-    created_at?: string;
-}
+
+
+import { useAppStore } from "../store/useAppStore";
 
 interface TaskListProps {
-    tasks: Task[];
-    selectedTaskId: number | null;
     onTaskSelect: (id: number) => void;
     projectName: string;
-    isTracking: boolean;
     onToggleTracking: () => void;
     onLogout: () => void;
     onQuit: () => void;
     onPreferences: () => void;
-    userEmail: string;
-    selectedProjectId?: number | null;
-    onTasksChange?: (tasks: Task[]) => void;
-    userNickname?: string;
-    recentProjects?: any[];
     onProjectNavigate?: (orgId: number, projId: number) => void;
 }
 
 export function TaskList({
-    tasks, selectedTaskId, onTaskSelect, projectName,
-    isTracking, onToggleTracking,
-    onLogout, onQuit, onPreferences, userEmail, selectedProjectId, onTasksChange,
-    userNickname, recentProjects, onProjectNavigate
+    onTaskSelect, projectName, onToggleTracking,
+    onLogout, onQuit, onPreferences, onProjectNavigate
 }: TaskListProps) {
+    const {
+        tasks, selectedTaskId, isTracking, email: userEmail,
+        selectedProjectId, setTasks: onTasksChange,
+        userNickname, recentProjects
+    } = useAppStore();
 
     const [showMenu, setShowMenu] = useState(false);
     const [searchTemp, setSearchTemp] = useState("");
@@ -93,7 +85,7 @@ export function TaskList({
             return;
         }
         try {
-            const newTask: any = await invoke("create_task", { name: newTaskName, projectId: selectedProjectId });
+            const newTask: TaskModel = await invoke("create_task", { name: newTaskName, projectId: selectedProjectId });
             if (onTasksChange) onTasksChange([...tasks, newTask]);
             setNewTaskName("");
         } catch (err) {
@@ -125,12 +117,27 @@ export function TaskList({
             await invoke("delete_task", { taskId });
             if (onTasksChange) onTasksChange(tasks.filter(t => t.id !== taskId));
             if (selectedTaskId === taskId) onTaskSelect(0);
-        } catch (err) { console.error(err); }
+        } catch (err) {
+            console.error(err);
+            const errorMsg = String(err);
+            let userFriendlyMsg = errorMsg;
+            if (errorMsg.includes("409 Conflict") || errorMsg.includes("Foreign key")) {
+                userFriendlyMsg = "Tidak dapat menghapus Task. Task ini tidak bisa dihapus karena sudah memiliki rekaman jam kerja yang terikat di dalamnya.";
+            }
+
+            try {
+                await message(userFriendlyMsg, { title: 'Penghapusan Ditolak', kind: 'error' });
+            } catch {
+                alert(userFriendlyMsg);
+            }
+
+            invoke("write_log", { message: `Task Delete Error: ${err}` }).catch(console.error);
+        }
     };
 
-    const handleStartEdit = (task: Task) => {
-        setEditingTaskId(task.id);
-        setEditingName(task.name);
+    const handleStartEdit = (t: TaskModel) => {
+        setEditingTaskId(t.id);
+        setEditingName(t.name);
     };
 
     const handleCheckUpdate = async () => {
@@ -200,7 +207,7 @@ export function TaskList({
         };
     }, [showMenu]);
 
-    const formatDate = (dateStr?: string) => {
+    const formatDate = (dateStr?: string | null) => {
         if (!dateStr) return "-";
         try {
             const d = new Date(dateStr);
@@ -256,7 +263,7 @@ export function TaskList({
                                         <div
                                             key={rp.id}
                                             className="menu-item"
-                                            onClick={() => { onProjectNavigate?.(rp.org_id, rp.id); setShowMenu(false); }}
+                                            onClick={() => { onProjectNavigate?.(rp.organization_id, rp.id); setShowMenu(false); }}
                                             title={`${rp.org_name}'s ${rp.name}`}
                                         >
                                             <span className="recent-proj-text">{rp.org_name}'s {rp.name}</span>

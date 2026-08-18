@@ -168,6 +168,30 @@ impl DatabaseManager {
             let _ = tx.execute("PRAGMA user_version = 1", []);
             log_event("Database schema migrated to Version 1.");
         }
+        if user_version < 2 {
+            // Version 2: App Cache and State Consolidation
+            let _ = tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS local_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    state_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cached_organizations (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    member_id INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS cached_projects (
+                    id INTEGER PRIMARY KEY,
+                    organization_id INTEGER NOT NULL,
+                    name TEXT NOT NULL
+                );
+                "
+            );
+            
+            let _ = tx.execute("PRAGMA user_version = 2", []);
+            log_event("Database schema migrated to Version 2 (Cache Consolidation).");
+        }
         
         let _ = tx.commit();
     }

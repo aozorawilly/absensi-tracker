@@ -1,42 +1,33 @@
 import { useState } from "react";
-
-interface Project {
-    id: number;
-    name: string;
-}
-
-interface Organization {
-    id: number;
-    name: string;
-}
+import { useAppStore } from "../store/useAppStore";
 
 interface SidebarProps {
-    organizations: Organization[];
-    projects: Project[];
-    selectedOrgId: number | null;
-    selectedProjectId: number | null;
     onOrgChange: (id: number) => void;
     onProjectChange: (id: number) => void;
     timerDisplay: string;
-    isTracking: boolean;
     onToggleTracking: () => void;
     onRefresh: () => void;
     width: number;
+    isIdlePaused: boolean;
 }
 
 export function Sidebar({
-    organizations,
-    projects,
-    selectedOrgId,
-    selectedProjectId,
     onOrgChange,
     onProjectChange,
     timerDisplay,
-    isTracking,
     onToggleTracking,
     onRefresh,
-    width
+    width,
+    isIdlePaused
 }: SidebarProps) {
+    const {
+        organizations,
+        projects,
+        selectedOrgId,
+        selectedProjectId,
+        isTracking
+    } = useAppStore();
+
     const [searchTemp, setSearchTemp] = useState("");
     const [searchActive, setSearchActive] = useState("");
 
@@ -49,11 +40,10 @@ export function Sidebar({
     };
 
     const formatProjectTime = (seconds?: number) => {
-        if (!seconds) return "0:00";
+        if (!seconds || seconds <= 0) return "0:00";
         const h = Math.floor(seconds / 3600);
         const m = Math.floor((seconds % 3600) / 60);
-        if (h > 0) return `${h}:${m.toString().padStart(2, "0")}`;
-        return `${m}:00`; // Matches C# style where 0:00 or M:00 is used
+        return `${h}:${m.toString().padStart(2, "0")}`;
     };
 
     return (
@@ -68,11 +58,11 @@ export function Sidebar({
                 {/* Start/Stop Button */}
                 <div className="action-container">
                     <button
-                        className={`play-stop-btn ${isTracking ? 'stopping' : 'starting'}`}
+                        className={`play-stop-btn ${isTracking && !isIdlePaused ? 'stopping' : 'starting'}`}
                         onClick={() => onToggleTracking()}
-                        disabled={!selectedOrgId || !selectedProjectId}
+                        disabled={!isTracking && (!selectedOrgId || !selectedProjectId)}
                     >
-                        {isTracking ? (
+                        {isTracking && !isIdlePaused ? (
                             <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
                                 <rect x="5" y="5" width="14" height="14" />
                             </svg>

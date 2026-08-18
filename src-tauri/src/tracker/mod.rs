@@ -12,13 +12,23 @@ pub mod idle;
 pub mod active_window;
 pub mod screenshot;
 pub mod browser;
-pub mod platform;
+pub mod common;
 
-#[cfg(target_os = "linux")]
 pub mod linux;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+
 
 #[cfg(test)]
 pub mod tests;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackerSource {
+    Extension,
+    AtSpi,
+    WindowTitle,
+}
 
 #[derive(Debug, Clone)]
 pub enum TrackerEvent {
@@ -28,7 +38,7 @@ pub enum TrackerEvent {
     IdleUpdated(u32),
     #[allow(dead_code)]
     ScreenshotTaken(Vec<u8>),
-    URLChanged(String),
+    URLChanged { url: String, source: TrackerSource },
 }
 
 pub trait TrackerPlugin: Send + Sync {
@@ -83,9 +93,9 @@ impl TrackerManager {
         let counter_clone = self.counter.clone();
         
         std::thread::spawn(move || {
-            let mut last_kb_tick = chrono::Local::now();
-            let mut last_mouse_tick = chrono::Local::now();
-            let mut last_combined_tick = chrono::Local::now();
+            let mut last_kb_sec: i64 = 0;
+            let mut last_mouse_sec: i64 = 0;
+            let mut last_combined_sec: i64 = 0;
             
             while is_running_clone.load(Ordering::SeqCst) {
                 if let Ok(event) = rx.try_recv() {
@@ -97,10 +107,10 @@ impl TrackerManager {
                         TrackerEvent::KeyboardActive(count) => {
                             counter_clone.keys_count.fetch_add(count as i32, Ordering::SeqCst);
                             counter_clone.idle_seconds.store(0, Ordering::SeqCst);
-                            let now = chrono::Local::now();
-                            if (now - last_kb_tick).num_seconds() >= 1 {
+                            let current_sec = chrono::Utc::now().timestamp();
+                            if current_sec > last_kb_sec {
                                 counter_clone.kb_active_seconds.fetch_add(1, Ordering::SeqCst);
-                                last_kb_tick = now;
+                                last_kb_sec = current_sec;
                             }
                             has_input = true;
                         }
@@ -109,10 +119,10 @@ impl TrackerManager {
                                 counter_clone.clicks_count.fetch_add(clicks as i32, Ordering::SeqCst);
                             }
                             counter_clone.idle_seconds.store(0, Ordering::SeqCst);
-                            let now = chrono::Local::now();
-                            if (now - last_mouse_tick).num_seconds() >= 1 {
+                            let current_sec = chrono::Utc::now().timestamp();
+                            if current_sec > last_mouse_sec {
                                 counter_clone.mouse_active_seconds.fetch_add(1, Ordering::SeqCst);
-                                last_mouse_tick = now;
+                                last_mouse_sec = current_sec;
                             }
                             has_input = true;
                         }
@@ -129,18 +139,75 @@ impl TrackerManager {
                         TrackerEvent::ScreenshotTaken(_data) => {
                             // Handled by manual scheduling
                         }
-                        TrackerEvent::URLChanged(url) => {
-                            let mut last_url = counter_clone.last_real_url.lock().unwrap();
-                            // Store as (raw_url, raw_url, raw_url) — normalization done when syncing
-                            *last_url = Some((url.clone(), url.clone(), url));
+                        TrackerEvent::URLChanged { url, source } => {
+                            let mut accept = true;
+                            {
+                                let last_src = counter_clone.last_url_source.lock().unwrap();
+                                let last_ts = counter_clone.last_url_timestamp.lock().unwrap();
+                                
+                                match source {
+                                    TrackerSource::Extension => { accept = true; }
+                                    TrackerSource::AtSpi => {
+                                        if let Some(src) = last_src.as_ref() {
+                                            if src == &TrackerSource::Extension {
+                                                if let Some(ts) = last_ts.as_ref() {
+                                                    if ts.elapsed().as_secs() as i64 <= crate::tracker::common::browser_extension::URL_FRESHNESS_THRESHOLD_SECS {
+                                                        accept = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TrackerSource::WindowTitle => {
+                                        if let Some(src) = last_src.as_ref() {
+                                            if src == &TrackerSource::Extension || src == &TrackerSource::AtSpi {
+                                                if let Some(ts) = last_ts.as_ref() {
+                                                    if ts.elapsed().as_secs() as i64 <= crate::tracker::common::browser_extension::URL_FRESHNESS_THRESHOLD_SECS {
+                                                        accept = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if accept {
+                                let mut last_url = counter_clone.last_real_url.lock().unwrap();
+                                
+                                let title = {
+                                    let lock = counter_clone.last_window.lock().unwrap();
+                                    lock.clone().unwrap_or_else(|| url.clone())
+                                };
+                                
+                                let domain = {
+                                    let mut check_url = url.clone();
+                                    if !check_url.starts_with("http") {
+                                        check_url = format!("http://{}", check_url);
+                                    }
+                                    if let Ok(parsed) = url::Url::parse(&check_url) {
+                                        if let Some(host) = parsed.host_str() {
+                                            host.trim_start_matches("www.").to_string()
+                                        } else {
+                                            url.clone()
+                                        }
+                                    } else {
+                                        url.clone()
+                                    }
+                                };
+                                
+                                *last_url = Some((url, title, domain));
+                                *counter_clone.last_url_source.lock().unwrap() = Some(source);
+                                *counter_clone.last_url_timestamp.lock().unwrap() = Some(std::time::Instant::now());
+                            }
                         }
                     }
 
                     if has_input {
-                        let now = chrono::Local::now();
-                        if (now - last_combined_tick).num_seconds() >= 1 {
+                        let current_sec = chrono::Utc::now().timestamp();
+                        if current_sec > last_combined_sec {
                             counter_clone.combined_active_seconds.fetch_add(1, Ordering::SeqCst);
-                            last_combined_tick = now;
+                            last_combined_sec = current_sec;
                         }
                     }
                 } else {
@@ -196,65 +263,88 @@ impl TrackerManager {
         let mut active = self.active_plugins.lock().unwrap();
         active.clear();
 
-        let candidates: Vec<Arc<dyn TrackerPlugin>> = vec![
-            // Keyboard
-            Arc::new(keyboard::EvdevKeyboardTracker::new()),
-            Arc::new(keyboard::DeviceQueryKeyboardTracker::new()),
-
-            // Mouse
-            Arc::new(mouse::EvdevMouseTracker::new()),
-            Arc::new(mouse::DeviceQueryMouseTracker::new()),
-            #[cfg(target_os = "windows")]
-            Arc::new(mouse::WindowsMouseScrollTracker::new()),
-
-            // Screenshots
-            Arc::new(screenshot::PortalScreenshotCapturer::new()),
-            Arc::new(screenshot::GnomeScreenshotCapturer::new()),
-            Arc::new(screenshot::CrateScreenshotCapturer::new()),
-            Arc::new(screenshot::GrimScreenshotCapturer::new()),
-            Arc::new(screenshot::GnomeScreenshotCliCapturer::new()),
-            Arc::new(screenshot::SpectacleScreenshotCapturer::new()),
-            Arc::new(screenshot::ScrotScreenshotCapturer::new()),
-
-            // Idle Detector
-            Arc::new(idle::MutterIdleTracker::new()),
-            Arc::new(idle::ScreenSaverIdleTracker::new()),
-            Arc::new(idle::EvdevSoftwareIdleTracker::new()),
-            Arc::new(idle::WindowsIdleTracker::new()),
-
-            // Active Window
-            Arc::new(active_window::X11ActiveWindowTracker::new()),
-            Arc::new(active_window::WindowsActiveWindowTracker::new()),
-            Arc::new(active_window::WaylandCompositorActiveWindowTracker::new()),
-
-            // Browser
-            Arc::new(browser::BrowserUrlTracker::new(ext_state)),
-        ];
-
-        let kb = select_best_plugin(&candidates, "keyboard", caps);
-        let ms = select_best_plugin(&candidates, "mouse", caps);
-        let ss = select_best_plugin(&candidates, "screenshot", caps);
-        let id = select_best_plugin(&candidates, "idle", caps);
-        let aw = select_best_plugin(&candidates, "window", caps);
-        let br = select_best_plugin(&candidates, "browser", caps);
-
-        let mut chosen = Vec::new();
-        if let Some(p) = kb { chosen.push(p); }
-        if let Some(p) = ms { chosen.push(p); }
-        if let Some(p) = ss { chosen.push(p); }
-        if let Some(p) = id { chosen.push(p); }
-        if let Some(p) = aw { chosen.push(p); }
-        if let Some(p) = br { chosen.push(p); }
-
-        for p in chosen {
-            log_event(&format!("TrackerManager: Selecting active plugin '{}'", p.name()));
-            match p.start(self.event_tx.clone()) {
-                Ok(_) => {
-                    log_event(&format!("TrackerManager: Successfully started '{}'", p.name()));
-                    active.push(p);
+        #[cfg(target_os = "windows")]
+        {
+            let chosen = windows::active_plugins(ext_state);
+            for p in chosen {
+                log_event(&format!("TrackerManager: Selecting active plugin '{}'", p.name()));
+                match p.start(self.event_tx.clone()) {
+                    Ok(_) => {
+                        log_event(&format!("TrackerManager: Successfully started '{}'", p.name()));
+                        active.push(p);
+                    }
+                    Err(err) => {
+                        log_event(&format!("TrackerManager: Failed starting '{}': {}. Transitioning to fallback...", p.name(), err));
+                    }
                 }
-                Err(err) => {
-                    log_event(&format!("TrackerManager: Failed starting '{}': {}. Transitioning to fallback...", p.name(), err));
+            }
+            return;
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let candidates: Vec<Arc<dyn TrackerPlugin>> = vec![
+                // Keyboard
+                Arc::new(keyboard::EvdevKeyboardTracker::new()),
+                Arc::new(crate::tracker::common::keyboard_device_query::DeviceQueryKeyboardTracker::new()),
+
+                // Mouse
+                Arc::new(mouse::EvdevMouseTracker::new()),
+                Arc::new(crate::tracker::common::mouse_device_query::DeviceQueryMouseTracker::new()),
+
+                // Screenshots
+                Arc::new(screenshot::PortalScreenshotCapturer::new()),
+                Arc::new(screenshot::GnomeScreenshotCapturer::new()),
+                Arc::new(crate::tracker::common::screenshot_crate::CrateScreenshotCapturer::new()),
+                Arc::new(screenshot::GrimScreenshotCapturer::new()),
+                Arc::new(screenshot::GnomeScreenshotCliCapturer::new()),
+                Arc::new(screenshot::SpectacleScreenshotCapturer::new()),
+                Arc::new(screenshot::ScrotScreenshotCapturer::new()),
+
+                // Idle Detector
+                Arc::new(idle::MutterIdleTracker::new()),
+                Arc::new(idle::ScreenSaverIdleTracker::new()),
+                Arc::new(idle::EvdevSoftwareIdleTracker::new()),
+
+                // Active Window
+                Arc::new(active_window::X11ActiveWindowTracker::new()),
+                Arc::new(active_window::WaylandCompositorActiveWindowTracker::new()),
+
+                // Browser
+                Arc::new(browser::BrowserUrlTracker::new(ext_state.clone())),
+                Arc::new(linux::browser_atspi::AtSpiBrowserTracker::new(ext_state)),
+            ];
+
+            let kb = select_best_plugin(&candidates, "keyboard", caps);
+            let ms = select_best_plugin(&candidates, "mouse", caps);
+            let ss = select_best_plugin(&candidates, "screenshot", caps);
+            let id = select_best_plugin(&candidates, "idle", caps);
+            let aw = select_best_plugin(&candidates, "window", caps);
+            let mut chosen = Vec::new();
+            if let Some(p) = kb { chosen.push(p); }
+            if let Some(p) = ms { chosen.push(p); }
+            if let Some(p) = ss { chosen.push(p); }
+            if let Some(p) = id { chosen.push(p); }
+            if let Some(p) = aw { chosen.push(p); }
+            
+            // For browsers, we want ALL supported plugins to run concurrently
+            // because arbitration is handled inside the event aggregator.
+            for p in candidates.iter() {
+                if p.name().to_lowercase().contains("browser") && p.is_supported(caps) {
+                    chosen.push(p.clone());
+                }
+            }
+
+            for p in chosen {
+                log_event(&format!("TrackerManager: Selecting active plugin '{}'", p.name()));
+                match p.start(self.event_tx.clone()) {
+                    Ok(_) => {
+                        log_event(&format!("TrackerManager: Successfully started '{}'", p.name()));
+                        active.push(p);
+                    }
+                    Err(err) => {
+                        log_event(&format!("TrackerManager: Failed starting '{}': {}. Transitioning to fallback...", p.name(), err));
+                    }
                 }
             }
         }

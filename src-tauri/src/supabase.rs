@@ -278,7 +278,7 @@ impl SupabaseClient {
         }
     }
 
-    pub async fn create_task(&self, token: &str, name: &str, project_id: i64, user_id: &str) -> Result<TaskModel, String> {
+    pub async fn create_task(&self, token: &str, name: &str, project_id: i64, user_id: &str, member_id: i64) -> Result<TaskModel, String> {
         let url = format!("{}/rest/v1/tasks", self.url);
         let body = serde_json::json!({
             "name": name,
@@ -299,7 +299,22 @@ impl SupabaseClient {
 
         if response.status().is_success() {
             let tasks = response.json::<Vec<TaskModel>>().await.map_err(|e| e.to_string())?;
-            tasks.into_iter().next().ok_or_else(|| "Empty response".to_string())
+            let task = tasks.into_iter().next().ok_or_else(|| "Empty response".to_string())?;
+            
+            // Auto-assign the creator (Desktop default behavior)
+            let assignee_url = format!("{}/rest/v1/task_assignees", self.url);
+            let assignee_body = serde_json::json!({
+                "task_id": task.id,
+                "organization_member_id": member_id,
+                "is_primary": true
+            });
+            let _ = self.client.post(assignee_url)
+                .header("Authorization", format!("Bearer {}", token))
+                .json(&assignee_body)
+                .send()
+                .await;
+                
+            Ok(task)
         } else {
             let err_text = response.text().await.unwrap_or_default();
             Err(format!("Create task failed: {}", err_text))
@@ -636,8 +651,84 @@ impl SupabaseClient {
         }
     }
 
+    /// Fetch idle timeout threshold (in seconds) for a member/org.
+    ///
+    /// Priority: member override (organization_member_settings JSONB) >
+    ///           global org setting (organization_settings key-value) >
+    ///           default 300 seconds.
+    ///
+    /// Expects the value stored as "N mins" (e.g. "10 mins"). Parsing
+    /// failures or missing rows all fall back to 300 — never panics.
+    pub async fn get_idle_timeout_setting(
+        &self,
+        token: &str,
+        member_id: i64,
+        org_id: i64,
+    ) -> Result<i32, String> {
+        const DEFAULT_SECS: i32 = 300;
+
+        /// Parse "N mins" -> N * 60.  Returns None on any failure.
+        fn parse_mins_to_secs(raw: &str) -> Option<i32> {
+            let trimmed = raw.trim();
+            let num_str = trimmed.split_whitespace().next()?;
+            let mins: i32 = num_str.parse().ok()?;
+            if mins <= 0 { return None; }
+            Some(mins * 60)
+        }
+
+        // 1. Member-level JSONB override
+        let url_member = format!(
+            "{}/rest/v1/organization_member_settings?organization_member_id=eq.{}&select=settings",
+            self.url, member_id
+        );
+        if let Ok(resp) = self
+            .client
+            .get(&url_member)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+        {
+            if let Ok(rows) = resp.json::<Vec<serde_json::Value>>().await {
+                if let Some(row) = rows.first() {
+                    if let Some(idle_raw) = row["settings"]["idle_timeout"].as_str() {
+                        if let Some(secs) = parse_mins_to_secs(idle_raw) {
+                            return Ok(secs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Org-level key-value fallback
+        let url_org = format!(
+            "{}/rest/v1/organization_settings?organization_id=eq.{}&setting_key=eq.idle_timeout&select=setting_value",
+            self.url, org_id
+        );
+        if let Ok(resp) = self
+            .client
+            .get(&url_org)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+        {
+            if let Ok(rows) = resp.json::<Vec<serde_json::Value>>().await {
+                if let Some(row) = rows.first() {
+                    if let Some(val_raw) = row["setting_value"].as_str() {
+                        if let Some(secs) = parse_mins_to_secs(val_raw) {
+                            return Ok(secs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Default
+        Ok(DEFAULT_SECS)
+    }
+
     #[allow(dead_code)]
     pub async fn sync_app_usage(&self, token: &str, logs: Vec<AppUsageLog>) -> Result<(), String> {
+
         let url = format!("{}/rest/v1/app_usage_logs", self.url);
         let response = self
             .client
@@ -874,12 +965,17 @@ pub struct AppState {
     pub last_metric_sync: Mutex<chrono::DateTime<chrono::Utc>>,
     pub is_idle_dialog_open: std::sync::atomic::AtomicBool,
     pub saved_idle_seconds: std::sync::atomic::AtomicI32,
+    pub dialog_open_extra_seconds: std::sync::atomic::AtomicI32,
     pub minimize_to_tray: std::sync::atomic::AtomicBool,
     /// Tracks total seconds already sent per time_slot key.
     /// This prevents duplicate counting when offline queue is replayed.
     pub slot_seconds_sent: std::sync::Mutex<std::collections::HashMap<String, i32>>,
     pub tracker_manager: std::sync::Mutex<Option<Arc<crate::tracker::TrackerManager>>>,
     pub is_quitting: std::sync::atomic::AtomicBool,
+    /// Idle threshold in seconds, refreshed from Supabase every 10-minute block.
+    /// Default 300 (5 mins). Reads from organization_member_settings (member
+    /// override) or organization_settings (global), falling back to 300.
+    pub idle_threshold_seconds: std::sync::atomic::AtomicI32,
 }
 
 

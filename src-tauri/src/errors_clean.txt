@@ -1,0 +1,43 @@
+warning: unused import: `crate::logging::log_event`
+--> src\tracker\keyboard.rs:6:5
+6 | use crate::logging::log_event;
+warning: unused import: `crate::logging::log_event`
+--> src\tracker\idle.rs:6:5
+6 | use crate::logging::log_event;
+warning: unused variable: `cmd`
+--> src\tracker\permissions.rs:178:25
+warning: unused variable: `tx`
+--> src\tracker\keyboard.rs:36:21
+warning: unused variable: `tx`
+--> src\tracker\mouse.rs:35:21
+warning: unused variable: `running_clone`
+--> src\tracker\idle.rs:51:13
+warning: unused variable: `tx_clone`
+--> src\tracker\idle.rs:52:13
+warning: unused variable: `running_clone`
+--> src\tracker\idle.rs:160:13
+warning: unused variable: `tx_clone`
+--> src\tracker\idle.rs:161:13
+warning: unused variable: `cmd`
+--> src\tracker\screenshot.rs:492:25
+warning: value assigned to `url_found` is never read
+--> src\tracker\browser.rs:58:37
+warning: unused variable: `app_handle`
+--> src\lib.rs:1664:19
+warning: unused variable: `app_state_tray`
+--> src\lib.rs:1584:17
+warning: fields `last_kb_time`, `last_mouse_time`, and `last_mouse_pos` are never read
+--> src\tracking.rs:15:9
+15 |     pub last_kb_time: Mutex<chrono::DateTime<chrono::Local>>,
+16 |     pub last_mouse_time: Mutex<chrono::DateTime<chrono::Local>>,
+warning: field `moves` is never read
+--> src\tracker\mod.rs:23:32
+warning: variant `ScreenshotTaken` is never constructed
+--> src\tracker\mod.rs:26:5
+warning: method `stop` is never used
+--> src\tracker\mod.rs:175:12
+warning: function `is_command_available` is never used
+--> src\tracker\permissions.rs:178:4
+warning: function `is_windows_admin` is never used
+--> src\tracker\platform\windows.rs:2:8
+warning: `Absensi-Tracker` (lib) generated 19 warnings (run `cargo fix --lib -p Absensi-Tracker` to apply 12 suggestions)

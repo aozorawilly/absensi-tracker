@@ -7,7 +7,9 @@ pub struct OfflineActivityRow {
     pub record: ActivityRecord,
     pub keys_count: i32,
     pub clicks_count: i32,
+    #[allow(dead_code)]
     pub status: String,
+    #[allow(dead_code)]
     pub retry_count: i32,
 }
 

@@ -21,19 +21,31 @@ fn get_log_path() -> PathBuf {
 }
 
 pub fn log_event(message: &str) {
-    let now = Local::now();
-    let log_line = format!("[{}] {}\n", now.format("%H:%M:%S"), message);
-
-    // Always print to console
-    print!("{}", log_line);
-
-    // Append to file silently
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(get_log_path())
+    #[cfg(debug_assertions)]
     {
-        let _ = file.write_all(log_line.as_bytes());
+        let important_keywords = [
+            "Auth", "Login", "Switching", "Connectivity", 
+            "Database", "Sync", "Upload", "Midnight", "Error", "Failed",
+            "tracking", "started", "paused"
+        ];
+
+        let msg_lower = message.to_lowercase();
+        let is_important = important_keywords.iter().any(|&k| msg_lower.contains(&k.to_lowercase()));
+
+        if is_important {
+            let now = Local::now();
+            let log_line = format!("[{}] {}\n", now.format("%H:%M:%S"), message);
+
+            print!("{}", log_line);
+
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(get_log_path())
+            {
+                let _ = file.write_all(log_line.as_bytes());
+            }
+        }
     }
 }
 

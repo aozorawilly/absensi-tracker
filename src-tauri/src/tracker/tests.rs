@@ -9,14 +9,15 @@ use tokio::sync::mpsc;
 use std::sync::atomic::Ordering;
 
 fn get_candidates() -> Vec<Arc<dyn TrackerPlugin>> {
-    vec![
+    let mut candidates: Vec<Arc<dyn TrackerPlugin>> = vec![
         Arc::new(keyboard::EvdevKeyboardTracker::new()) as Arc<dyn TrackerPlugin>,
-        Arc::new(keyboard::DeviceQueryKeyboardTracker::new()),
+        Arc::new(crate::tracker::common::keyboard_device_query::DeviceQueryKeyboardTracker::new()),
         Arc::new(mouse::EvdevMouseTracker::new()),
-        Arc::new(mouse::DeviceQueryMouseTracker::new()),
+        #[cfg(not(target_os = "windows"))]
+        Arc::new(crate::tracker::common::mouse_device_query::DeviceQueryMouseTracker::new()),
         Arc::new(screenshot::PortalScreenshotCapturer::new()),
         Arc::new(screenshot::GnomeScreenshotCapturer::new()),
-        Arc::new(screenshot::CrateScreenshotCapturer::new()),
+        Arc::new(crate::tracker::common::screenshot_crate::CrateScreenshotCapturer::new()),
         Arc::new(screenshot::GrimScreenshotCapturer::new()),
         Arc::new(screenshot::GnomeScreenshotCliCapturer::new()),
         Arc::new(screenshot::SpectacleScreenshotCapturer::new()),
@@ -24,11 +25,18 @@ fn get_candidates() -> Vec<Arc<dyn TrackerPlugin>> {
         Arc::new(idle::MutterIdleTracker::new()),
         Arc::new(idle::ScreenSaverIdleTracker::new()),
         Arc::new(idle::EvdevSoftwareIdleTracker::new()),
-        Arc::new(idle::WindowsIdleTracker::new()),
         Arc::new(active_window::X11ActiveWindowTracker::new()),
-        Arc::new(active_window::WindowsActiveWindowTracker::new()),
         Arc::new(active_window::WaylandCompositorActiveWindowTracker::new()),
-    ]
+    ];
+
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(Arc::new(crate::tracker::windows::idle::WindowsIdleTracker::new()));
+        candidates.push(Arc::new(crate::tracker::windows::active_window::WindowsActiveWindowTracker::new()));
+        candidates.push(Arc::new(crate::tracker::windows::mouse::WindowsMouseTracker::new()));
+    }
+
+    candidates
 }
 
 fn subsystem_report(f: &mut std::fs::File, label: &str, filter_fn: impl Fn(&str) -> bool, caps: &SystemCapabilities, all: &[Arc<dyn TrackerPlugin>]) {
@@ -86,6 +94,13 @@ fn test_all_platforms() {
         active_window_supported: false,
         screenshot_supported: true,
         browser_extension_connected: true,
+        gnome_shell_screenshot_available: true,
+        hyprland_available: false,
+        sway_available: false,
+        xdotool_available: false,
+        kwin_dbus_available: false,
+        atspi_bus_available: false,
+        atspi_enabled: false,
     }, "Ubuntu 24.04 LTS - GNOME Wayland (evdev DENIED)");
 
     // 2. Ubuntu 26 Wayland
@@ -100,6 +115,13 @@ fn test_all_platforms() {
         active_window_supported: false,
         screenshot_supported: true,
         browser_extension_connected: true,
+        gnome_shell_screenshot_available: true,
+        hyprland_available: false,
+        sway_available: false,
+        xdotool_available: false,
+        kwin_dbus_available: false,
+        atspi_bus_available: false,
+        atspi_enabled: false,
     }, "Ubuntu 26.04 - GNOME Wayland (evdev GRANTED)");
 
     // 3. Ubuntu X11
@@ -114,7 +136,14 @@ fn test_all_platforms() {
         active_window_supported: true,
         screenshot_supported: true,
         browser_extension_connected: false,
-    }, "Ubuntu - GNOME X11");
+        gnome_shell_screenshot_available: false,
+        hyprland_available: false,
+        sway_available: false,
+        xdotool_available: true,
+        kwin_dbus_available: false,
+        atspi_bus_available: false,
+        atspi_enabled: false,
+    }, "Ubuntu X11 (Fallback Mode)");
 
     writeln!(f, "").unwrap();
     writeln!(f, "=== END OF REPORT ===").unwrap();
@@ -123,6 +152,8 @@ fn test_all_platforms() {
 
 #[test]
 fn test_integration_assertions() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let _guard = rt.enter();
     let path = std::path::PathBuf::from(r"C:\temp\integration_verification.txt");
     let mut f = std::fs::File::create(&path).expect("Cannot create output file");
 
@@ -188,15 +219,19 @@ fn test_integration_assertions() {
     writeln!(f, "\n3. TESTING SCREENSHOT FILE VALIDITY").unwrap();
     let screenshot_result = crate::tracker::screenshot::capture_screen_with_fallbacks(None);
     match screenshot_result {
-        Ok(data) => {
+        Ok(screens) => {
+            let data = &screens[0];
             writeln!(f, "  Screenshot captured successfully. Buffer size: {} bytes", data.len()).unwrap();
             assert!(data.len() > 100, "Screenshot buffer is too small to be valid image data!");
             
-            // Check JPEG Magic Bytes [0xFF, 0xD8]
+            // Check JPEG Magic Bytes [0xFF, 0xD8] or WebP RIFF [0x52, 0x49]
             let magic_header = &data[0..2];
             writeln!(f, "  Magic Header bytes: {:02X} {:02X}", magic_header[0], magic_header[1]).unwrap();
-            assert_eq!(magic_header, &[0xFF, 0xD8], "Invalid JPEG file header!");
-            writeln!(f, "  RESULT: OK (Valid JPEG image headers verified - no empty or corrupt files)").unwrap();
+            assert!(
+                magic_header == &[0xFF, 0xD8] || magic_header == &[0x52, 0x49],
+                "Invalid image file header! Expected JPEG or WebP (RIFF)"
+            );
+            writeln!(f, "  RESULT: OK (Valid image headers verified - no empty or corrupt files)").unwrap();
         }
         Err(e) => {
             writeln!(f, "  Failed to capture screen: {}. (If running headless/sandbox, this is expected)", e).unwrap();
@@ -235,6 +270,7 @@ fn test_integration_assertions() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_live_e2e() {
     let path = std::path::PathBuf::from(r"C:\temp\live_e2e_verification.txt");
     let mut f = std::fs::File::create(&path).expect("Cannot create output file");
@@ -323,7 +359,7 @@ async fn test_live_e2e() {
 
     // 4. Capture screenshot check & Live storage upload
     writeln!(f, "\n[Live Screenshot Capture & Upload]").unwrap();
-    let shot_bytes = match crate::tracker::screenshot::capture_screen_with_fallbacks(None) {
+    let screens = match crate::tracker::screenshot::capture_screen_with_fallbacks(None) {
         Ok(b) => b,
         Err(e) => {
             writeln!(f, "  Screenshot failed: {}", e).unwrap();
@@ -331,6 +367,7 @@ async fn test_live_e2e() {
         }
     };
 
+    let shot_bytes = screens.into_iter().next().unwrap();
     writeln!(f, "  Successfully captured a real screenshot. Buffer: {} bytes", shot_bytes.len()).unwrap();
     assert!(shot_bytes.len() > 100);
     let jpg_header = &shot_bytes[0..2];
@@ -528,4 +565,73 @@ fn test_local_state_migration() {
     assert_eq!(updated_state.last_user_id.as_deref(), Some("test-uuid-migration"));
     
     let _ = std::fs::remove_file(temp_cache_file);
+}
+
+#[test]
+fn test_url_arbitration_logic() {
+    use crate::tracker::{TrackerManager, TrackerEvent, TrackerSource};
+    use crate::tracking::ActivityCounter;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let counter = Arc::new(ActivityCounter::new());
+    counter.is_tracking.store(true, std::sync::atomic::Ordering::SeqCst);
+    let manager = TrackerManager::new(counter.clone());
+    
+    let ext_state = Arc::new(crate::server::ExtensionState::new());
+    manager.start(ext_state);
+
+    let tx = manager.event_tx.clone();
+
+    // 1. Send Extension URL
+    tx.send(TrackerEvent::URLChanged { url: "http://extension.com".to_string(), source: TrackerSource::Extension }).unwrap();
+    std::thread::sleep(Duration::from_millis(100)); // allow aggregator to process
+
+    {
+        let lock = counter.last_real_url.lock().unwrap();
+        assert_eq!(lock.as_ref().unwrap().0, "http://extension.com");
+    }
+    {
+        let lock = counter.last_url_source.lock().unwrap();
+        assert_eq!(lock.as_ref().unwrap(), &TrackerSource::Extension);
+    }
+
+    // 2. Immediately send AT-SPI URL (should be IGNORED because Extension is fresh)
+    tx.send(TrackerEvent::URLChanged { url: "http://atspi.com".to_string(), source: TrackerSource::AtSpi }).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    {
+        let lock = counter.last_real_url.lock().unwrap();
+        assert_eq!(lock.as_ref().unwrap().0, "http://extension.com", "AT-SPI should be ignored when Extension is fresh");
+    }
+
+    // 3. Artificially age the timestamp
+    {
+        let mut ts_lock = counter.last_url_timestamp.lock().unwrap();
+        *ts_lock = Some(std::time::Instant::now() - Duration::from_secs(10));
+    }
+
+    // 4. Send AT-SPI URL again (should be ACCEPTED now because Extension is stale)
+    tx.send(TrackerEvent::URLChanged { url: "http://atspi2.com".to_string(), source: TrackerSource::AtSpi }).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    {
+        let lock = counter.last_real_url.lock().unwrap();
+        assert_eq!(lock.as_ref().unwrap().0, "http://atspi2.com", "AT-SPI should be accepted when Extension is stale");
+    }
+    {
+        let lock = counter.last_url_source.lock().unwrap();
+        assert_eq!(lock.as_ref().unwrap(), &TrackerSource::AtSpi);
+    }
+
+    // 5. Send WindowTitle URL (should be IGNORED because AT-SPI is fresh)
+    tx.send(TrackerEvent::URLChanged { url: "http://window.com".to_string(), source: TrackerSource::WindowTitle }).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    {
+        let lock = counter.last_real_url.lock().unwrap();
+        assert_eq!(lock.as_ref().unwrap().0, "http://atspi2.com", "WindowTitle should be ignored when AT-SPI is fresh");
+    }
+
+    manager.stop();
 }

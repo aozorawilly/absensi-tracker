@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Absensi Tracker",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.ubig.absensi-tracker",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1422",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -27,6 +27,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": "v1Compatible",
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -44,9 +45,9 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://gitlab.ubig.co.id/api/v4/projects/422/releases/permalink/latest/downloads/latest.json"
+        "https://gitlab.ubig.co.id/absensi/absensi-desktop-releases/-/raw/main/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYwNEZFOUE3RjI5QkJBNzMKUldSenVwdnlwK2xQWUhFcGtMdkExYmd2ejNVQUJ5cFJCMk1CVFNYRDNNOXVmUWpiV1RhVEpTYW0K"
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFBODZFMDU4NTcyQzlCQTcKUldTbm15eFhXT0NHcWsrUnlLY2lFYVZaUkF5WmNKYkp6Tjc3cVZHc2FKNDZLc1kzUkJzdXNJY1YK"
     }
   }
 }

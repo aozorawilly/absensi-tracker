@@ -25,6 +25,8 @@ pub struct ActivityCounter {
     pub app_sessions: Mutex<HashMap<String, i32>>,
     pub url_usage: Mutex<HashMap<String, (String, String, i32)>>,
     pub last_real_url: Mutex<Option<(String, String, String)>>,
+    pub last_url_source: Mutex<Option<crate::tracker::TrackerSource>>,
+    pub last_url_timestamp: Mutex<Option<std::time::Instant>>,
     #[allow(dead_code)]
     pub transient_seconds: AtomicI32,
 }
@@ -49,10 +51,13 @@ impl ActivityCounter {
             app_sessions: Mutex::new(HashMap::new()),
             url_usage: Mutex::new(HashMap::new()),
             last_real_url: Mutex::new(None),
+            last_url_source: Mutex::new(None),
+            last_url_timestamp: Mutex::new(None),
             transient_seconds: AtomicI32::new(0),
         }
     }
 }
+
 
 pub fn start_tracking(
     counter: Arc<ActivityCounter>,
@@ -64,14 +69,60 @@ pub fn start_tracking(
     manager.start(ext_state);
     *app_state.tracker_manager.lock().unwrap() = Some(manager);
     
-    // Periodically increment tracked_seconds_since_sync every second if tracking is active
+    // Periodically increment tracked_seconds_since_sync using monotonic time
     let c = counter.clone();
+    let a = app_state.clone();
     std::thread::spawn(move || {
+        let mut last_tick = std::time::Instant::now();
+        let mut previous_app = String::new();
+        
         loop {
-            if c.is_tracking.load(Ordering::SeqCst) {
-                c.tracked_seconds_since_sync.fetch_add(1, Ordering::SeqCst);
+            let now = std::time::Instant::now();
+            let elapsed = now.duration_since(last_tick).as_secs();
+            
+            if elapsed > 0 {
+                let safe_elapsed = std::cmp::min(elapsed, 2) as i32;
+                
+                if a.is_idle_dialog_open.load(Ordering::SeqCst) {
+                    a.dialog_open_extra_seconds.fetch_add(safe_elapsed, Ordering::SeqCst);
+                } else if c.is_tracking.load(Ordering::SeqCst) && c.idle_seconds.load(Ordering::SeqCst) < a.idle_threshold_seconds.load(Ordering::SeqCst) {
+                    c.tracked_seconds_since_sync.fetch_add(safe_elapsed, Ordering::SeqCst);
+                    
+                    // Accumulate App Usage
+                    let current_app_opt = {
+                        let lock = c.last_track_app.lock().unwrap();
+                        lock.clone()
+                    };
+                    if let Some(app_name) = current_app_opt {
+                        if !app_name.trim().is_empty() {
+                            let mut usage_map = c.app_usage.lock().unwrap();
+                            *usage_map.entry(app_name.clone()).or_insert(0) += safe_elapsed;
+                            
+                            if app_name != previous_app {
+                                let mut session_map = c.app_sessions.lock().unwrap();
+                                *session_map.entry(app_name.clone()).or_insert(0) += 1;
+                                previous_app = app_name;
+                            }
+                        }
+                    }
+                    
+                    // Accumulate URL Usage
+                    let current_url_opt = {
+                        let lock = c.last_real_url.lock().unwrap();
+                        lock.clone()
+                    };
+                    if let Some((url, title, domain)) = current_url_opt {
+                        if !url.trim().is_empty() {
+                            let mut url_map = c.url_usage.lock().unwrap();
+                            let entry = url_map.entry(url.clone()).or_insert((title, domain, 0));
+                            entry.2 += safe_elapsed;
+                        }
+                    }
+                }
+                
+                last_tick += std::time::Duration::from_secs(elapsed);
             }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
 }

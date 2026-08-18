@@ -1,0 +1,23 @@
+{
+  "name": "absensi-tracker-extension",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Browser extension untuk Absensi Tracker — melacak URL browser aktif",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:chrome": "node build.mjs --target chrome",
+    "build:firefox": "node build.mjs --target firefox",
+    "dev:chrome": "node build.mjs --target chrome --watch",
+    "prepare": "node build.mjs --icons-only"
+  },
+  "dependencies": {
+    "webextension-polyfill": "^0.12.0"
+  },
+  "devDependencies": {
+    "@types/webextension-polyfill": "^0.10.7",
+    "sharp": "^0.33.5",
+    "typescript": "~5.8.3",
+    "vite": "^5.4.0"
+  }
+}
