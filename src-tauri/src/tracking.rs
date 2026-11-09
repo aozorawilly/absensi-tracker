@@ -59,15 +59,13 @@ impl ActivityCounter {
 }
 
 
-pub fn start_tracking(
+pub fn init_tracker_manager(
     counter: Arc<ActivityCounter>,
-    ext_state: Arc<crate::server::ExtensionState>,
     app_state: Arc<crate::supabase::AppState>,
 ) {
-    log_event("tracking::start_tracking: Initializing TrackerManager.");
+    log_event("tracking::init_tracker_manager: Initializing TrackerManager.");
     let manager = Arc::new(crate::tracker::TrackerManager::new(counter.clone()));
-    manager.start(ext_state);
-    *app_state.tracker_manager.lock().unwrap() = Some(manager);
+    *app_state.tracker_manager.lock().unwrap_or_else(|e| e.into_inner()) = Some(manager);
     
     // Periodically increment tracked_seconds_since_sync using monotonic time
     let c = counter.clone();
@@ -90,16 +88,16 @@ pub fn start_tracking(
                     
                     // Accumulate App Usage
                     let current_app_opt = {
-                        let lock = c.last_track_app.lock().unwrap();
+                        let lock = c.last_track_app.lock().unwrap_or_else(|e| e.into_inner());
                         lock.clone()
                     };
                     if let Some(app_name) = current_app_opt {
                         if !app_name.trim().is_empty() {
-                            let mut usage_map = c.app_usage.lock().unwrap();
+                            let mut usage_map = c.app_usage.lock().unwrap_or_else(|e| e.into_inner());
                             *usage_map.entry(app_name.clone()).or_insert(0) += safe_elapsed;
                             
                             if app_name != previous_app {
-                                let mut session_map = c.app_sessions.lock().unwrap();
+                                let mut session_map = c.app_sessions.lock().unwrap_or_else(|e| e.into_inner());
                                 *session_map.entry(app_name.clone()).or_insert(0) += 1;
                                 previous_app = app_name;
                             }
@@ -108,12 +106,12 @@ pub fn start_tracking(
                     
                     // Accumulate URL Usage
                     let current_url_opt = {
-                        let lock = c.last_real_url.lock().unwrap();
+                        let lock = c.last_real_url.lock().unwrap_or_else(|e| e.into_inner());
                         lock.clone()
                     };
                     if let Some((url, title, domain)) = current_url_opt {
                         if !url.trim().is_empty() {
-                            let mut url_map = c.url_usage.lock().unwrap();
+                            let mut url_map = c.url_usage.lock().unwrap_or_else(|e| e.into_inner());
                             let entry = url_map.entry(url.clone()).or_insert((title, domain, 0));
                             entry.2 += safe_elapsed;
                         }

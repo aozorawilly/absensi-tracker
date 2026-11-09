@@ -154,7 +154,7 @@ impl TrackerPlugin for WindowsMouseTracker {
             handles.push(hook_handle);
         }
 
-        *self.threads.lock().unwrap() = handles;
+        *self.threads.lock().unwrap_or_else(|e| e.into_inner()) = handles;
         Ok(())
     }
 
@@ -170,7 +170,7 @@ impl TrackerPlugin for WindowsMouseTracker {
             }
         }
         
-        let mut threads_guard = self.threads.lock().unwrap();
+        let mut threads_guard = self.threads.lock().unwrap_or_else(|e| e.into_inner());
         for h in threads_guard.drain(..) {
             let _ = h.join();
         }

@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Organization } from "../types";
+import { useAppStore } from "../store/useAppStore";
+import { t } from "../utils/i18n";
 
 interface LoginProps {
   onLoginSuccess: (email: string, nickname: string, orgs: Organization[]) => void;
@@ -11,6 +13,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   const [password, setPassword] = useState("");
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [error, setError] = useState("");
+  const language = useAppStore(s => s.language);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -33,7 +36,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
 
       onLoginSuccess(email, nickname, orgs);
     } catch (err: any) {
-      setError("Login failed. Please check your credentials.");
+      setError(t(language, 'login', 'failed'));
       try { await invoke("logout"); } catch (_) {}
       await invoke("write_log", { message: `Login failure: ${String(err)}` });
     } finally {
@@ -47,7 +50,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         <h1 style={{ marginBottom: '20px', textAlign: 'center' }}>Absensi Tracker</h1>
         <form onSubmit={handleLogin}>
           <div style={{ marginBottom: '15px' }}>
-            <label style={{ display: 'block', fontSize: '12px', color: '#666' }}>Email</label>
+            <label style={{ display: 'block', fontSize: '12px', color: '#666' }}>{t(language, 'login', 'email')}</label>
             <input
               type="email"
               value={email}
@@ -58,7 +61,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
             />
           </div>
           <div style={{ marginBottom: '20px' }}>
-            <label style={{ display: 'block', fontSize: '12px', color: '#666' }}>Password</label>
+            <label style={{ display: 'block', fontSize: '12px', color: '#666' }}>{t(language, 'login', 'password')}</label>
             <input
               type="password"
               value={password}
@@ -82,7 +85,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
               cursor: isLoggingIn ? 'not-allowed' : 'pointer'
             }}
           >
-            {isLoggingIn ? "Logging in..." : "Login"}
+            {isLoggingIn ? t(language, 'login', 'checking') : t(language, 'login', 'button')}
           </button>
         </form>
       </div>

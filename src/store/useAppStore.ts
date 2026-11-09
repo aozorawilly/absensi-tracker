@@ -20,6 +20,7 @@ interface AppState {
   // User State
   userNickname: string;
   email: string;
+  language: 'id' | 'en';
 
   // Feature State
   recentProjects: Project[];
@@ -40,6 +41,7 @@ interface AppState {
 
   setUserNickname: (nickname: string) => void;
   setEmail: (email: string) => void;
+  setLanguage: (lang: 'id' | 'en') => void;
   
   setRecentProjects: (projects: Project[]) => void;
   setRecentTasks: (tasks: TaskModel[]) => void;
@@ -68,6 +70,7 @@ export const useAppStore = create<AppState>((set) => ({
 
   userNickname: "",
   email: "",
+  language: "en",
 
   recentProjects: loadRecentProjects(),
   recentTasks: [],
@@ -86,6 +89,7 @@ export const useAppStore = create<AppState>((set) => ({
 
   setUserNickname: (nickname) => set({ userNickname: nickname }),
   setEmail: (email) => set({ email: email }),
+  setLanguage: (lang) => set({ language: lang }),
 
   setRecentProjects: (projects) => {
     set({ recentProjects: projects });
@@ -106,6 +110,7 @@ export const useAppStore = create<AppState>((set) => ({
     secondsElapsed: 0,
     userNickname: "",
     email: "",
+    language: "en",
     recentProjects: []
   })
 }));

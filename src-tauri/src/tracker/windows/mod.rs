@@ -7,24 +7,22 @@ pub mod mouse;
 pub mod browser;
 pub mod app_name;
 
-pub fn active_plugins(ext_state: Arc<crate::server::ExtensionState>) -> Vec<Arc<dyn TrackerPlugin>> {
-    vec![
-        // Keyboard (Common)
-        Arc::new(crate::tracker::common::keyboard_device_query::DeviceQueryKeyboardTracker::new()),
+pub fn active_plugins(ext_state: Arc<crate::server::ExtensionState>, record_activity: bool, track_apps_urls: bool) -> Vec<Arc<dyn TrackerPlugin>> {
+    let mut plugins: Vec<Arc<dyn TrackerPlugin>> = Vec::new();
 
-        // Mouse (Windows specific combining device_query and Win32 hook)
-        Arc::new(mouse::WindowsMouseTracker::new()),
+    // Idle and Screenshots are always active
+    plugins.push(Arc::new(idle::WindowsIdleTracker::new()));
+    plugins.push(Arc::new(crate::tracker::common::screenshot_crate::CrateScreenshotCapturer::new()));
 
-        // Idle (Windows specific)
-        Arc::new(idle::WindowsIdleTracker::new()),
+    if record_activity {
+        plugins.push(Arc::new(crate::tracker::common::keyboard_device_query::DeviceQueryKeyboardTracker::new()));
+        plugins.push(Arc::new(mouse::WindowsMouseTracker::new()));
+    }
 
-        // Active Window (Windows specific)
-        Arc::new(active_window::WindowsActiveWindowTracker::new()),
+    if track_apps_urls {
+        plugins.push(Arc::new(active_window::WindowsActiveWindowTracker::new()));
+        plugins.push(Arc::new(browser::WindowsBrowserTracker::new(ext_state)));
+    }
 
-        // Screenshots (Common - we use the Screenshots crate for Windows)
-        Arc::new(crate::tracker::common::screenshot_crate::CrateScreenshotCapturer::new()),
-
-        // Browser (Windows specific with common fallback)
-        Arc::new(browser::WindowsBrowserTracker::new(ext_state)),
-    ]
+    plugins
 }

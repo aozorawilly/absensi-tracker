@@ -59,13 +59,13 @@ impl TrackerPlugin for WindowsActiveWindowTracker {
             }
         });
 
-        *self.thread.lock().unwrap() = Some(handle);
+        *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(())
     }
 
     fn stop(&self) -> Result<(), String> {
         self.running.store(false, Ordering::SeqCst);
-        if let Some(h) = self.thread.lock().unwrap().take() {
+        if let Some(h) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
         Ok(())

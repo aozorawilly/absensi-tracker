@@ -35,8 +35,9 @@ build_linux:
     - rustup target add x86_64-unknown-linux-gnu
 
   script:
-    - npm install
-    - npm run tauri build
+    - npm install -g pnpm
+    - pnpm install
+    - pnpm tauri build
 
   artifacts:
     name: "absensi-tracker-build-$CI_COMMIT_REF_NAME"

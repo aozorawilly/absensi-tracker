@@ -516,6 +516,123 @@ impl SupabaseClient {
         }
     }
 
+    /// Upsert a timer session into `time_entries`.
+    /// Called when the timer starts (stops_at = None) and when it stops (stops_at = Some(...)).
+    /// Uses a client-generated UUID so we can upsert idempotently without duplicates.
+    pub async fn upsert_time_entry(
+        &self,
+        token: &str,
+        member_id: i64,
+        project_id: Option<i64>,
+        session_uuid: &str,
+        starts_at: chrono::DateTime<chrono::Utc>,
+        stops_at: Option<chrono::DateTime<chrono::Utc>>,
+        focus_seconds: i32,
+        idle_seconds: i32,
+    ) -> Result<(), String> {
+        let url = format!("{}/rest/v1/time_entries", self.url);
+
+        // entry_date in local timezone so it matches the user's working day
+        let local = starts_at.with_timezone(&chrono::Local);
+        let entry_date = local.format("%Y-%m-%d").to_string();
+
+        let duration_seconds = stops_at
+            .map(|s| (s - starts_at).num_seconds() as i32)
+            .unwrap_or(0);
+
+        let mut body = serde_json::json!({
+            "client_uuid":             session_uuid,
+            "organization_member_id":  member_id,
+            "entry_date":              entry_date,
+            "starts_at":               starts_at.to_rfc3339(),
+            "focus_seconds":           focus_seconds,
+            "idle_seconds":            idle_seconds,
+            "duration_seconds":        duration_seconds,
+            "source":                  "desktop_app",
+        });
+
+        if let Some(pid) = project_id {
+            body["project_id"] = serde_json::json!(pid);
+        }
+        if let Some(stop) = stops_at {
+            body["stops_at"] = serde_json::json!(stop.to_rfc3339());
+        }
+
+        // Prefer-resolution=merge-duplicates for idempotent upsert on client_uuid unique key
+        let response = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Prefer", "resolution=merge-duplicates,return=minimal")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            log_event(&format!(
+                "[TimeEntry] Upserted session {} starts={} stops={:?} focus={}s",
+                session_uuid, starts_at, stops_at, focus_seconds
+            ));
+            Ok(())
+        } else {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            Err(format!("upsert_time_entry failed: {} - {}", status, text))
+        }
+    }
+
+    /// Insert a saved idle period into `idle_time_records`.
+    /// Called when the user chooses "keep idle time" in the idle dialog.
+    pub async fn insert_idle_record(
+        &self,
+        token: &str,
+        member_id: i64,
+        project_id: Option<i64>,
+        starts_at: chrono::DateTime<chrono::Utc>,
+        ends_at: chrono::DateTime<chrono::Utc>,
+        idle_type: &str,   // "user_kept" | "auto"
+    ) -> Result<(), String> {
+        let url = format!("{}/rest/v1/idle_time_records", self.url);
+        let duration_seconds = (ends_at - starts_at).num_seconds() as i32;
+
+        let mut body = serde_json::json!({
+            "organization_member_id": member_id,
+            "starts_at":              starts_at.to_rfc3339(),
+            "ends_at":                ends_at.to_rfc3339(),
+            "duration_seconds":       duration_seconds,
+            "idle_type":              idle_type,
+            "is_billable":            false,
+        });
+
+        if let Some(pid) = project_id {
+            body["project_id"] = serde_json::json!(pid);
+        }
+
+        let response = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Prefer", "return=minimal")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if response.status().is_success() {
+            log_event(&format!(
+                "[IdleRecord] Inserted idle {} → {} ({}s, type={})",
+                starts_at, ends_at, duration_seconds, idle_type
+            ));
+            Ok(())
+        } else {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            Err(format!("insert_idle_record failed: {} - {}", status, text))
+        }
+    }
+
+
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_app_usage_rpc(
         &self,
@@ -726,6 +843,84 @@ impl SupabaseClient {
         Ok(DEFAULT_SECS)
     }
 
+    pub async fn get_tracking_settings(
+        &self,
+        token: &str,
+        member_id: i64,
+        org_id: i64,
+    ) -> Result<(bool, bool), String> {
+        let mut record_activity = true;
+        let mut track_apps_urls = true;
+        let mut record_activity_found = false;
+        let mut track_apps_urls_found = false;
+
+        // 1. Member-level JSONB override
+        let url_member = format!(
+            "{}/rest/v1/organization_member_settings?organization_member_id=eq.{}&select=settings",
+            self.url, member_id
+        );
+        if let Ok(resp) = self
+            .client
+            .get(&url_member)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+        {
+            if let Ok(rows) = resp.json::<Vec<serde_json::Value>>().await {
+                if let Some(row) = rows.first() {
+                    if let Some(settings) = row.get("settings") {
+                        if let Some(val) = settings.get("record_activity") {
+                            if let Some(b) = val.as_bool() {
+                                record_activity = b;
+                                record_activity_found = true;
+                            }
+                        }
+                        if let Some(val) = settings.get("track_apps_urls") {
+                            if let Some(b) = val.as_bool() {
+                                track_apps_urls = b;
+                                track_apps_urls_found = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Org-level key-value fallback
+        if !record_activity_found || !track_apps_urls_found {
+            let url_org = format!(
+                "{}/rest/v1/organization_settings?organization_id=eq.{}&setting_key=in.(record_activity,track_apps_urls)&select=setting_key,setting_value",
+                self.url, org_id
+            );
+            if let Ok(resp) = self
+                .client
+                .get(&url_org)
+                .header("Authorization", format!("Bearer {}", token))
+                .send()
+                .await
+            {
+                if let Ok(rows) = resp.json::<Vec<serde_json::Value>>().await {
+                    for row in rows {
+                        if let (Some(key), Some(val)) = (row.get("setting_key"), row.get("setting_value")) {
+                            if key.as_str() == Some("record_activity") && !record_activity_found {
+                                if let Some(b) = val.as_bool() {
+                                    record_activity = b;
+                                }
+                            }
+                            if key.as_str() == Some("track_apps_urls") && !track_apps_urls_found {
+                                if let Some(b) = val.as_bool() {
+                                    track_apps_urls = b;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((record_activity, track_apps_urls))
+    }
+
     #[allow(dead_code)]
     pub async fn sync_app_usage(&self, token: &str, logs: Vec<AppUsageLog>) -> Result<(), String> {
 
@@ -791,20 +986,35 @@ impl SupabaseClient {
 
     pub async fn get_project_stats(&self, token: &str, member_id: i64, project_id: i64) -> Result<i32, String> {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let time_entries_total = self
-            .get_time_entries_stats(token, member_id, &today, Some(project_id))
-            .await
-            .unwrap_or(0);
-        let activities_total = self
-            .get_activities_stats(token, member_id, &today, Some(project_id))
-            .await
-            .unwrap_or(0);
-        let activity_total = self
-            .get_activity_log_stats(token, member_id, &today, Some(project_id))
-            .await
-            .unwrap_or(0);
+        let time_entries_total = match self.get_time_entries_stats(token, member_id, &today, Some(project_id)).await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::logging::log_event(&format!("get_time_entries_stats error for proj {}: {}", project_id, e));
+                0
+            }
+        };
+        let activities_total = match self.get_activities_stats(token, member_id, &today, Some(project_id)).await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::logging::log_event(&format!("get_activities_stats error for proj {}: {}", project_id, e));
+                0
+            }
+        };
+        let activity_total = match self.get_activity_log_stats(token, member_id, &today, Some(project_id)).await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::logging::log_event(&format!("get_activity_log_stats error for proj {}: {}", project_id, e));
+                0
+            }
+        };
 
-        Ok(time_entries_total.max(activities_total).max(activity_total))
+        let max_total = time_entries_total.max(activities_total).max(activity_total);
+        crate::logging::log_event(&format!(
+            "[Sync] Project {} stats: time_entries={}, activities={}, activity_logs={}, max={}",
+            project_id, time_entries_total, activities_total, activity_total, max_total
+        ));
+
+        Ok(max_total)
     }
 
     async fn get_activities_stats(
@@ -962,6 +1172,8 @@ pub struct AppState {
     pub timer_seconds: std::sync::atomic::AtomicI32,
     pub _current_slot: Mutex<Option<String>>,
     pub persistence: Mutex<Option<crate::persistence::PersistenceManager>>,
+    pub ext_state: Mutex<Option<Arc<crate::server::ExtensionState>>>,
+    pub current_tracking_settings: Mutex<(bool, bool)>,
     pub last_metric_sync: Mutex<chrono::DateTime<chrono::Utc>>,
     pub is_idle_dialog_open: std::sync::atomic::AtomicBool,
     pub saved_idle_seconds: std::sync::atomic::AtomicI32,
@@ -976,6 +1188,12 @@ pub struct AppState {
     /// Default 300 (5 mins). Reads from organization_member_settings (member
     /// override) or organization_settings (global), falling back to 300.
     pub idle_threshold_seconds: std::sync::atomic::AtomicI32,
+    /// UUID of the currently active timer session.
+    /// Generated when tracking starts; used to upsert time_entries idempotently.
+    pub current_session_uuid: tokio::sync::Mutex<String>,
+    /// Unix timestamp (seconds UTC) when the current session started.
+    /// 0 means no active session.
+    pub current_session_start_ts: std::sync::atomic::AtomicI64,
 }
 
 

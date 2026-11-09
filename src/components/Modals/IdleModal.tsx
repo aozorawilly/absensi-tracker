@@ -22,7 +22,7 @@ export const IdleModal: React.FC<IdleModalProps> = ({ idleMins, projectName, tas
         <div style={{ background: '#1e88e5', padding: '12px 16px' }}>
           <span style={{ color: 'white', fontSize: '14px', fontWeight: '500' }}>Idle time alert</span>
         </div>
-        
+
         {/* Body */}
         <div style={{ padding: '24px' }}>
           {/* Main Box */}
@@ -32,25 +32,20 @@ export const IdleModal: React.FC<IdleModalProps> = ({ idleMins, projectName, tas
                 YOU HAVE BEEN IDLE FOR
               </div>
               <div style={{ fontSize: '32px', fontWeight: 'bold', color: '#333' }}>
-                {idleMins} minutes
+                {idleMins} {idleMins === 1 ? 'minute' : 'minutes'}
               </div>
             </div>
-            
+
             {/* Project / Task Row */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '16px', borderTop: '1px solid #e0e0e0' }}>
               <div style={{ fontSize: '13px', color: '#555' }}>
                 <div style={{ marginBottom: '4px' }}><strong>Project:</strong> {projectName}</div>
                 <div><strong>To-do:</strong> {taskName || '-'}</div>
               </div>
-              <button 
-                onClick={() => {}} 
-                style={{ background: 'none', border: 'none', color: '#1e88e5', fontSize: '13px', cursor: 'pointer', padding: 0 }}
-              >
-                Reassign time
-              </button>
+              {/* "Reassign time" button hidden — feature not yet implemented */}
             </div>
           </div>
-          
+
           {/* Radio Buttons */}
           <div style={{ marginBottom: '24px' }}>
             <div style={{ fontSize: '14px', fontWeight: '500', color: '#333', marginBottom: '12px' }}>
@@ -58,18 +53,18 @@ export const IdleModal: React.FC<IdleModalProps> = ({ idleMins, projectName, tas
             </div>
             <div style={{ display: 'flex', gap: '24px' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px', cursor: 'pointer' }}>
-                <input 
-                  type="radio" 
-                  name="idleAction" 
+                <input
+                  type="radio"
+                  name="idleAction"
                   checked={!keepIdle}
                   onChange={() => setKeepIdle(false)}
                 />
                 No, discard idle time
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px', cursor: 'pointer' }}>
-                <input 
-                  type="radio" 
-                  name="idleAction" 
+                <input
+                  type="radio"
+                  name="idleAction"
                   checked={keepIdle}
                   onChange={() => setKeepIdle(true)}
                 />
@@ -77,17 +72,17 @@ export const IdleModal: React.FC<IdleModalProps> = ({ idleMins, projectName, tas
               </label>
             </div>
           </div>
-          
+
           {/* Action Buttons */}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px' }}>
-            <button 
-              onClick={() => onAction(keepIdle ? "stop" : "discard")} 
+            <button
+              onClick={() => onAction(keepIdle ? "stop" : "discard")}
               style={{ padding: '8px 16px', background: 'white', color: '#333', border: '1px solid #ccc', borderRadius: '4px', cursor: 'pointer', fontSize: '14px', fontWeight: '500' }}
             >
               Stop timer
             </button>
-            <button 
-              onClick={() => onAction(keepIdle ? "keep" : "discard_resume")} 
+            <button
+              onClick={() => onAction(keepIdle ? "keep" : "discard_resume")}
               style={{ padding: '8px 16px', background: '#1e88e5', color: 'white', border: '1px solid #1e88e5', borderRadius: '4px', cursor: 'pointer', fontSize: '14px', fontWeight: '500' }}
             >
               Resume timer

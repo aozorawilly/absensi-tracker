@@ -75,13 +75,13 @@ impl TrackerPlugin for WindowsBrowserTracker {
             }
         });
 
-        *self.thread.lock().unwrap() = Some(handle);
+        *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(())
     }
 
     fn stop(&self) -> Result<(), String> {
         self.running.store(false, Ordering::SeqCst);
-        if let Some(h) = self.thread.lock().unwrap().take() {
+        if let Some(h) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
         Ok(())
@@ -145,7 +145,7 @@ fn get_windows_browser_url() -> Option<String> {
                         if val.starts_with("STRING(") && val.ends_with(")") {
                             val = val.trim_start_matches("STRING(").trim_end_matches(')').to_string();
                         }
-                        if !val.is_empty() && (val.contains(".") || val.contains("://")) {
+                        if !val.is_empty() && (val.contains(".") || val.contains("://") || val.starts_with("localhost") || val.starts_with("127.0.0.1")) {
                             return Some(val);
                         }
                     }

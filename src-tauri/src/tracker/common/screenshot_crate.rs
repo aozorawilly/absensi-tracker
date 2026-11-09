@@ -65,7 +65,7 @@ impl ScreenshotCapturerSpecific for CrateScreenshotCapturer {
                             (height / factor).max(1),
                             screenshots::image::imageops::FilterType::Triangle,
                         );
-                        dynamic_image = small.resize(width, height, screenshots::image::imageops::FilterType::Nearest);
+                        dynamic_image = small.resize(width, height, screenshots::image::imageops::FilterType::Triangle);
                     }
                 }
                 

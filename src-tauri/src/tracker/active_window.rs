@@ -1,4 +1,4 @@
-use crate::tracker::{TrackerEvent, TrackerPlugin};
+use crate::tracker::{TrackerEvent, TrackerPlugin, TrackerSource};
 use crate::tracker::permissions::SystemCapabilities;
 use tokio::sync::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +40,12 @@ impl TrackerPlugin for X11ActiveWindowTracker {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
+                        let app_clone = app.clone();
+                        let title_clone = win.title.clone();
                         let _ = tx_clone.send(TrackerEvent::WindowChanged { app, title: win.title });
+                        if let Some(pseudo_url) = try_parse_browser_title_to_url(&app_clone, &title_clone) {
+                            let _ = tx_clone.send(TrackerEvent::URLChanged { url: pseudo_url, source: TrackerSource::WindowTitle });
+                        }
                     }
                     Err(e) => {
                         log_event(&format!("ActiveWindow_X11: Failed: {:?}", e));
@@ -109,7 +114,12 @@ impl TrackerPlugin for WaylandCompositorActiveWindowTracker {
                     if app != last_app || title != last_title {
                         last_app = app.clone();
                         last_title = title.clone();
+                        let app_clone = app.clone();
+                        let title_clone = title.clone();
                         let _ = tx_clone.send(TrackerEvent::WindowChanged { app, title });
+                        if let Some(pseudo_url) = try_parse_browser_title_to_url(&app_clone, &title_clone) {
+                            let _ = tx_clone.send(TrackerEvent::URLChanged { url: pseudo_url, source: TrackerSource::WindowTitle });
+                        }
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -140,7 +150,9 @@ fn get_wayland_active_window(caps: &'static SystemCapabilities) -> Option<(Strin
         if let Some(r) = get_xdotool_active_window() { return Some(r); }
     }
     if caps.desktop == "gnome" {
-        if let Some(r) = get_gnome_shell_active_window() { return Some(r); }
+        // GNOME Shell.Eval was removed in GNOME 45+.
+        // Fall back to process heuristic for native Wayland apps.
+        if let Some(r) = get_proc_active_process() { return Some(r); }
     }
     if caps.kwin_dbus_available {
         if let Some(r) = get_kwin_active_window() { return Some(r); }
@@ -228,44 +240,9 @@ fn get_xdotool_active_window() -> Option<(String, String)> {
     Some((if app.is_empty() { "unknown".to_string() } else { app }, title))
 }
 
-// ─── 4. GNOME Shell D-Bus Eval ───────────────────────────────────────────────
-
-fn get_gnome_shell_active_window() -> Option<(String, String)> {
-    let class_out = std::process::Command::new("gdbus")
-        .args([
-            "call", "--session",
-            "--dest", "org.gnome.Shell",
-            "--object-path", "/org/gnome/Shell",
-            "--method", "org.gnome.Shell.Eval",
-            "let a=global.get_window_actors().find(w=>w.meta_window.has_focus()); a?a.meta_window.get_wm_class():''"
-        ]).output().ok()?;
-
-    if !class_out.status.success() { return None; }
-    let app = parse_gdbus_result(&String::from_utf8_lossy(&class_out.stdout))?;
-    if app.is_empty() { return None; }
-
-    let title_out = std::process::Command::new("gdbus")
-        .args([
-            "call", "--session",
-            "--dest", "org.gnome.Shell",
-            "--object-path", "/org/gnome/Shell",
-            "--method", "org.gnome.Shell.Eval",
-            "let a=global.get_window_actors().find(w=>w.meta_window.has_focus()); a?a.meta_window.get_title():''"
-        ]).output().ok()?;
-
-    let title = if title_out.status.success() {
-        parse_gdbus_result(&String::from_utf8_lossy(&title_out.stdout)).unwrap_or_default()
-    } else { String::new() };
-
-    Some((app, title))
-}
-
-/// Parse `(true, 'Firefox',)` → `"Firefox"`
-fn parse_gdbus_result(raw: &str) -> Option<String> {
-    let inner = raw.trim().trim_start_matches('(').trim_end_matches(')').trim_end_matches(',');
-    let val = inner.splitn(2, ',').nth(1)?.trim().trim_matches('\'').trim_matches('"').to_string();
-    if val.is_empty() { None } else { Some(val) }
-}
+// ─── 4. GNOME Wayland fallback ───────────────────────────────────────────────
+// GNOME Shell.Eval was removed in GNOME 45+.
+// Native Wayland app detection is limited; use process heuristic instead.
 
 // ─── 5. KDE KWin + wmctrl ────────────────────────────────────────────────────
 
@@ -338,4 +315,48 @@ fn get_proc_active_process() -> Option<(String, String)> {
         }
     }
     None
+}
+
+fn try_parse_browser_title_to_url(app: &str, title: &str) -> Option<String> {
+    let app_lower = app.to_lowercase();
+    let is_browser = app_lower.contains("firefox") ||
+                     app_lower.contains("chrome") ||
+                     app_lower.contains("chromium") ||
+                     app_lower.contains("brave") ||
+                     app_lower.contains("edge") ||
+                     app_lower.contains("vivaldi") ||
+                     app_lower.contains("opera");
+                     
+    if !is_browser || title.is_empty() {
+        return None;
+    }
+
+    let mut stripped_title = title;
+    
+    // Check for common separators: hyphen or em-dash
+    if let Some(idx) = title.rfind(" - ") {
+        let last_part = &title[idx + 3..];
+        let lp_lower = last_part.to_lowercase();
+        if lp_lower.contains("firefox") || lp_lower.contains("chrome") || 
+           lp_lower.contains("brave") || lp_lower.contains("edge") || 
+           lp_lower.contains("opera") || lp_lower.contains("vivaldi") || 
+           lp_lower.contains("chromium") {
+            stripped_title = &title[..idx];
+        }
+    } else if let Some(idx) = title.rfind(" — ") { // em-dash
+        let last_part = &title[idx + 3..];
+        let lp_lower = last_part.to_lowercase();
+        if lp_lower.contains("firefox") || lp_lower.contains("chrome") || 
+           lp_lower.contains("brave") || lp_lower.contains("edge") || 
+           lp_lower.contains("opera") || lp_lower.contains("vivaldi") || 
+           lp_lower.contains("chromium") {
+            stripped_title = &title[..idx];
+        }
+    }
+    
+    let result = stripped_title.trim();
+    if result.is_empty() {
+        return None;
+    }
+    Some(result.to_string())
 }

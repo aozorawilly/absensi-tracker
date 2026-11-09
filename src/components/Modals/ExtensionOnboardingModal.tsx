@@ -1,6 +1,10 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
+
+// Extension not yet published to store.
+// Enable buttons and fill in real URLs once the extension is approved and live.
+const CHROME_STORE_URL: string | null = null;   // e.g. "https://chrome.google.com/webstore/detail/absensi-tracker/XXXXX"
+const FIREFOX_STORE_URL: string | null = null;  // e.g. "https://addons.mozilla.org/en-US/firefox/addon/absensi-tracker/"
 
 interface ExtensionStatus {
   paired: boolean;
@@ -11,9 +15,6 @@ interface ExtensionStatus {
 interface ExtensionOnboardingModalProps {
   onClose: () => void;
 }
-
-const CHROME_STORE_URL = "https://chrome.google.com/webstore"; // Diupdate setelah submit
-const FIREFOX_STORE_URL = "https://addons.mozilla.org";         // Diupdate setelah submit
 
 export const ExtensionOnboardingModal: React.FC<ExtensionOnboardingModalProps> = ({ onClose }) => {
   const [status, setStatus] = useState<ExtensionStatus | null>(null);
@@ -28,27 +29,33 @@ export const ExtensionOnboardingModal: React.FC<ExtensionOnboardingModalProps> =
     }
   }, []);
 
-  // Poll status tiap 3 detik saat modal terbuka
+  // Poll every 3 seconds while modal is open
   useEffect(() => {
     void fetchStatus();
     const interval = setInterval(() => void fetchStatus(), 3000);
     return () => clearInterval(interval);
   }, [fetchStatus]);
 
-  // Tutup otomatis kalau sudah paired
+  // Auto-close once paired
   useEffect(() => {
     if (status?.paired) {
-      setTimeout(() => onClose(), 2000); // Beri waktu user lihat status hijau
+      setTimeout(() => onClose(), 2000);
     }
   }, [status?.paired, onClose]);
 
   const isPaired = status?.paired === true;
+  const chromeAvailable = CHROME_STORE_URL !== null;
+  const firefoxAvailable = FIREFOX_STORE_URL !== null;
 
   const handleInstallChrome = async () => {
+    if (!CHROME_STORE_URL) return;
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
     await openUrl(CHROME_STORE_URL);
   };
 
   const handleInstallFirefox = async () => {
+    if (!FIREFOX_STORE_URL) return;
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
     await openUrl(FIREFOX_STORE_URL);
   };
 
@@ -76,8 +83,8 @@ export const ExtensionOnboardingModal: React.FC<ExtensionOnboardingModalProps> =
             Install Browser Extension
           </h2>
           <p style={{ color: "#666", fontSize: "14px", marginTop: "6px", lineHeight: 1.5 }}>
-            Extension ini mengirim URL browser aktif ke Absensi Tracker secara real-time,
-            melengkapi deteksi otomatis yang sudah berjalan.
+            This extension sends your active browser URL to Absensi Tracker in real-time,
+            complementing the automatic activity detection already running.
           </p>
         </div>
 
@@ -92,56 +99,92 @@ export const ExtensionOnboardingModal: React.FC<ExtensionOnboardingModalProps> =
           <div>
             <div style={{ fontWeight: 600, fontSize: "14px", color: isPaired ? "#166534" : "#92400e" }}>
               {isPaired
-                ? "Extension terhubung!"
+                ? "Extension connected!"
                 : status === null
-                  ? "Memeriksa status..."
-                  : "Menunggu extension terinstall"}
+                  ? "Checking status..."
+                  : "Waiting for extension to be installed"}
             </div>
             <div style={{ fontSize: "12px", color: "#888", marginTop: "2px" }}>
               {isPaired
-                ? "Menutup otomatis dalam beberapa detik..."
-                : "Setelah install, extension akan terhubung otomatis"}
+                ? "Closing automatically in a moment..."
+                : "Once installed, the extension will connect automatically"}
             </div>
           </div>
         </div>
 
         {!isPaired && (
           <>
-            {/* Tombol install */}
+            {/* Install buttons — Coming Soon if not published yet */}
             <div style={{ display: "flex", gap: "10px", marginBottom: "20px" }}>
-              <button
-                id="btn-install-chrome"
-                onClick={handleInstallChrome}
+              {/* Chrome / Edge / Brave */}
+              <div
                 style={{
-                  flex: 1, padding: "12px", borderRadius: "8px", border: "1px solid #e2e8f0",
-                  background: "#fff", cursor: "pointer", display: "flex", flexDirection: "column",
-                  alignItems: "center", gap: "6px", transition: "all 0.2s"
+                  flex: 1, padding: "12px", borderRadius: "8px",
+                  border: "1px solid #e2e8f0",
+                  background: chromeAvailable ? "#fff" : "#f8fafc",
+                  display: "flex", flexDirection: "column",
+                  alignItems: "center", gap: "6px",
+                  opacity: chromeAvailable ? 1 : 0.65,
+                  cursor: chromeAvailable ? "pointer" : "not-allowed",
+                  transition: "all 0.2s",
                 }}
-                onMouseEnter={e => (e.currentTarget.style.background = "#f8fafc")}
-                onMouseLeave={e => (e.currentTarget.style.background = "#fff")}
+                onClick={chromeAvailable ? handleInstallChrome : undefined}
+                onMouseEnter={chromeAvailable ? (e) => ((e.currentTarget as HTMLDivElement).style.background = "#f0f4ff") : undefined}
+                onMouseLeave={chromeAvailable ? (e) => ((e.currentTarget as HTMLDivElement).style.background = "#fff") : undefined}
+                title={chromeAvailable ? "Open Chrome Web Store" : "Extension not yet available on Chrome Web Store"}
+                role="button"
+                id="btn-install-chrome"
+                aria-disabled={!chromeAvailable}
               >
                 <span style={{ fontSize: "24px" }}>🌐</span>
                 <span style={{ fontWeight: 600, fontSize: "13px", color: "#1a1a1a" }}>
                   Chrome / Edge / Brave
                 </span>
-                <span style={{ fontSize: "11px", color: "#007bff" }}>Buka Chrome Web Store →</span>
-              </button>
+                {chromeAvailable ? (
+                  <span style={{ fontSize: "11px", color: "#007bff" }}>Open Chrome Web Store →</span>
+                ) : (
+                  <span style={{
+                    fontSize: "11px", color: "#fff", background: "#6c757d",
+                    padding: "2px 8px", borderRadius: "10px", fontWeight: 600
+                  }}>
+                    Coming Soon
+                  </span>
+                )}
+              </div>
 
-              <button
-                id="btn-install-firefox"
-                onClick={handleInstallFirefox}
+              {/* Firefox */}
+              <div
                 style={{
-                  flex: 1, padding: "12px", borderRadius: "8px", border: "1px solid #e2e8f0",
-                  background: "#fff", cursor: "pointer", display: "flex", flexDirection: "column",
-                  alignItems: "center", gap: "6px", transition: "all 0.2s"
+                  flex: 1, padding: "12px", borderRadius: "8px",
+                  border: "1px solid #e2e8f0",
+                  background: firefoxAvailable ? "#fff" : "#f8fafc",
+                  display: "flex", flexDirection: "column",
+                  alignItems: "center", gap: "6px",
+                  opacity: firefoxAvailable ? 1 : 0.65,
+                  cursor: firefoxAvailable ? "pointer" : "not-allowed",
+                  transition: "all 0.2s",
                 }}
-                onMouseEnter={e => (e.currentTarget.style.background = "#f8fafc")}
-                onMouseLeave={e => (e.currentTarget.style.background = "#fff")}
+                onClick={firefoxAvailable ? handleInstallFirefox : undefined}
+                onMouseEnter={firefoxAvailable ? (e) => ((e.currentTarget as HTMLDivElement).style.background = "#fff4f0") : undefined}
+                onMouseLeave={firefoxAvailable ? (e) => ((e.currentTarget as HTMLDivElement).style.background = "#fff") : undefined}
+                title={firefoxAvailable ? "Open Firefox Add-ons" : "Extension not yet available on Firefox Add-ons"}
+                role="button"
+                id="btn-install-firefox"
+                aria-disabled={!firefoxAvailable}
               >
                 <span style={{ fontSize: "24px" }}>🦊</span>
                 <span style={{ fontWeight: 600, fontSize: "13px", color: "#1a1a1a" }}>Firefox</span>
-                <span style={{ fontSize: "11px", color: "#e07b39" }}>Buka Firefox Add-ons →</span>
-              </button>
+                {firefoxAvailable ? (
+                  <span style={{ fontSize: "11px", color: "#e07b39" }}>Open Firefox Add-ons →</span>
+                ) : (
+                  <span style={{
+                    fontSize: "11px", color: "#fff", background: "#6c757d",
+                    padding: "2px 8px", borderRadius: "10px", fontWeight: 600
+                  }}>
+                    Coming Soon
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* Info box */}
@@ -149,8 +192,16 @@ export const ExtensionOnboardingModal: React.FC<ExtensionOnboardingModalProps> =
               background: "#f8f9fa", padding: "12px 16px", borderRadius: "8px",
               marginBottom: "20px", fontSize: "13px", color: "#555", lineHeight: 1.6
             }}>
-              <strong>Setelah install:</strong> Extension akan otomatis terhubung ke app ini.
-              Tidak ada konfigurasi manual yang diperlukan.
+              {!chromeAvailable && !firefoxAvailable ? (
+                <>
+                  <strong>📢 Extension is pending store review.</strong> Once available, the buttons above
+                  will activate automatically. Time tracking, screenshots, and app activity continue
+                  to work normally without the extension.
+                </>
+              ) : (
+                <><strong>After installing:</strong> The extension will connect to this app automatically.
+                No manual configuration required.</>
+              )}
             </div>
           </>
         )}
@@ -166,7 +217,7 @@ export const ExtensionOnboardingModal: React.FC<ExtensionOnboardingModalProps> =
               style={{ cursor: "pointer" }}
             />
             <label htmlFor="neverShowExt" style={{ fontSize: "12px", color: "#888", cursor: "pointer" }}>
-              Jangan tampilkan lagi
+              Don't show again
             </label>
           </div>
           <button
@@ -177,7 +228,7 @@ export const ExtensionOnboardingModal: React.FC<ExtensionOnboardingModalProps> =
               border: "none", borderRadius: "6px", cursor: "pointer", fontWeight: 500, fontSize: "13px"
             }}
           >
-            {isPaired ? "Selesai" : "Lewati"}
+            {isPaired ? "Done" : "Skip"}
           </button>
         </div>
       </div>

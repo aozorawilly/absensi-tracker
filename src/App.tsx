@@ -13,14 +13,13 @@ import { Login } from "./components/Login";
 import { PreferencesModal } from "./components/Modals/PreferencesModal";
 import { IdleModal } from "./components/Modals/IdleModal";
 import { WaylandModal } from "./components/Modals/WaylandModal";
-import { ExtensionOnboardingModal } from "./components/Modals/ExtensionOnboardingModal";
+// import { ExtensionOnboardingModal } from "./components/Modals/ExtensionOnboardingModal";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { useAppStore } from "./store/useAppStore";
 import { Organization, Project, TaskModel, SessionData, LastSelected } from "./types";
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [isOnline, setIsOnline] = useState(navigator.onLine);
 
   // Zustand State
     const {
@@ -44,7 +43,9 @@ function App() {
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [showWaylandModal, setShowWaylandModal] = useState<boolean>(false);
-  const [showExtensionOnboarding, setShowExtensionOnboarding] = useState<boolean>(false);
+  // const [showExtensionOnboarding, setShowExtensionOnboarding] = useState<boolean>(false);
+  // Update checker: simpan info update yang tertunda saat tracking sedang aktif
+  const [pendingUpdate, setPendingUpdate] = useState<{ version: string; body?: string | null; install: () => Promise<void> } | null>(null);
   
       
   const timerRef = useRef<number | null>(null);
@@ -61,22 +62,33 @@ function App() {
         const update = await check();
         if (update) {
           log(`[Updater] Found update: ${update.version}`);
-          
-          const isIndo = navigator.language.toLowerCase().startsWith('id');
-          const title = isIndo ? 'Update Tersedia' : 'Update Available';
-          const bodyTitle = isIndo ? 'Catatan Rilis' : 'Release Notes';
-          const fallbackBody = isIndo ? 'Pembaruan minor' : 'Minor update';
-          const promptMsg = isIndo 
-            ? `Versi baru (${update.version}) telah tersedia!\n\n${bodyTitle}:\n${update.body || fallbackBody}\n\nApakah Anda ingin mengunduh dan menginstalnya sekarang?`
-            : `A new version (${update.version}) is available!\n\n${bodyTitle}:\n${update.body || fallbackBody}\n\nWould you like to download and install it now?`;
-          const okLabel = isIndo ? 'Ya, Install Sekarang' : 'Yes, Install Now';
-          const cancelLabel = isIndo ? 'Nanti' : 'Later';
 
-          const yes = await ask(promptMsg, { title, kind: 'info', okLabel, cancelLabel });
-          if (yes) {
+          // Snooze: jika user sudah pilih "Besok", skip sampai besok
+          const snoozeUntil = localStorage.getItem("update_snooze_until");
+          if (snoozeUntil && new Date().toISOString() < snoozeUntil) {
+            log(`[Updater] Update snoozed until ${snoozeUntil}, skipping prompt`);
+            return;
+          }
+
+          // Defer: jika sedang tracking, simpan update info dan tampilkan setelah tracking berhenti
+          const currentIsTracking = useAppStore.getState().isTracking;
+          if (currentIsTracking) {
+            log(`[Updater] Tracking aktif, defer update notification untuk ${update.version}`);
+            setPendingUpdate({
+              version: update.version,
+              body: update.body,
+              install: async () => {
+                await update.downloadAndInstall();
+                await relaunch();
+              }
+            });
+            return;
+          }
+
+          await promptUpdate(update.version, update.body ?? null, async () => {
             await update.downloadAndInstall();
             await relaunch();
-          }
+          });
         }
       } catch (err) {
         log(`[Updater] Failed to check for updates: ${err}`);
@@ -92,6 +104,36 @@ function App() {
     return () => window.clearInterval(intervalId);
   }, []);
 
+  // Helper: show update dialog with a "Remind Me Tomorrow" snooze option
+  const promptUpdate = async (
+    version: string,
+    body: string | null,
+    install: () => Promise<void>
+  ) => {
+    const promptMsg =
+      `Versi baru (${version}) telah tersedia!\n\nCatatan Rilis:\n${body || 'Minor update'}\n\n` +
+      `Unduh dan install sekarang, atau ingatkan kembali besok?`;
+    try {
+      const yes = await ask(promptMsg, {
+        title: 'Update Tersedia',
+        kind: 'info',
+        okLabel: 'Ya, Install Sekarang',
+        cancelLabel: 'Ingatkan Besok',
+      });
+      if (yes) {
+        await install();
+      } else {
+        // Snooze for 24 hours
+        const tomorrow = new Date();
+        tomorrow.setDate(tomorrow.getDate() + 1);
+        localStorage.setItem("update_snooze_until", tomorrow.toISOString());
+        log(`[Updater] Update snoozed until ${tomorrow.toISOString()}`);
+      }
+    } catch (err) {
+      log(`[Updater] Failed to show update prompt: ${err}`);
+    }
+  };
+
   useEffect(() => {
     // 1. Sidebar resizing logic
     if (isResizingSidebar) {
@@ -99,11 +141,11 @@ function App() {
         setSidebarWidth(Math.max(200, Math.min(480, e.clientX)));
       };
       const handleMouseUp = () => setIsResizingSidebar(false);
-      window.addEventListener("mousemove", handleMouseMove);
-      window.addEventListener("mouseup", handleMouseUp);
+      document.addEventListener("mousemove", handleMouseMove);
+      document.addEventListener("mouseup", handleMouseUp);
       return () => {
-        window.removeEventListener("mousemove", handleMouseMove);
-        window.removeEventListener("mouseup", handleMouseUp);
+        document.removeEventListener("mousemove", handleMouseMove);
+        document.removeEventListener("mouseup", handleMouseUp);
       };
     }
   }, [isResizingSidebar]);
@@ -126,17 +168,25 @@ function App() {
           const metadata = session.user?.user_metadata || {};
           const userEmail = session.user?.email || "";
           const nickname = metadata.nickname || metadata.full_name || metadata.display_name || userEmail.split('@')[0];
+          const lang = metadata.language || metadata.locale || 'en';
+          useAppStore.getState().setLanguage(lang.startsWith('id') ? 'id' : 'en');
           setIsAuthenticated(true);
           setEmail(userEmail);
           setUserNickname(nickname);
-          log(`[Startup] Session restored: ${userEmail} (nickname: ${nickname})`);
+          log(`[Startup] Session restored: ${userEmail} (nickname: ${nickname}, lang: ${lang})`);
           setIsAuthenticated(true);
           log("[Startup] isAuthenticated → true");
         } else {
-          log("[Startup] No valid session found");
+          log("[Startup] No valid session found, clearing state.");
+          setIsAuthenticated(false);
+          useAppStore.getState().resetData();
+          try { await invoke("logout"); } catch (_) {}
         }
       } catch (err) {
         log(`[Startup] checkSession FAILED: ${err}`);
+        setIsAuthenticated(false);
+        useAppStore.getState().resetData();
+        try { await invoke("logout"); } catch (_) {}
       }
     };
     checkSession();
@@ -173,6 +223,7 @@ function App() {
   }, [selectedProjectId, selectedTaskId, isAuthenticated]);
 
   // Cek extension status saat pertama login — tampilkan onboarding jika belum paired
+  /* 
   useEffect(() => {
     if (!isAuthenticated) return;
     const never = localStorage.getItem("never_show_extension_onboarding") === "true";
@@ -189,6 +240,7 @@ function App() {
     };
     void checkExt();
   }, [isAuthenticated]);
+  */
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -209,20 +261,15 @@ function App() {
   }, [isAuthenticated]);
 
   useEffect(() => {
+    // Refresh data saat koneksi pulih (OfflineIndicator mengelola tampilan status secara mandiri)
     const handleOnline = () => {
-      setIsOnline(true);
       if (isAuthenticated) {
         fetchOrganizations();
       }
     };
-    const handleOffline = () => {
-      setIsOnline(false);
-    };
     window.addEventListener("online", handleOnline);
-    window.addEventListener("offline", handleOffline);
     return () => {
       window.removeEventListener("online", handleOnline);
-      window.removeEventListener("offline", handleOffline);
     };
   }, [isAuthenticated]);
 
@@ -380,7 +427,10 @@ function App() {
       try {
         const cachedProjects: Project[] = await invoke("get_cached_projects", { orgId });
         if (cachedProjects && cachedProjects.length > 0) {
-          const initialCached = cachedProjects.map((p) => ({ ...p, total_seconds: 0 }));
+          const initialCached = cachedProjects.map((p) => {
+            const existing = useAppStore.getState().projects.find(sp => sp.id === p.id);
+            return { ...p, total_seconds: existing?.total_seconds || 0 };
+          });
           if (switchSeq === undefined || orgSwitchSeqRef.current === switchSeq) {
             setProjects(initialCached);
             log(`[Startup] Loaded ${cachedProjects.length} cached projects for org ${orgId}.`);
@@ -391,7 +441,8 @@ function App() {
       }
       // -------------------------
 
-      const org = organizations.find((o) => o.id === orgId);
+      const currentOrgs = useAppStore.getState().organizations;
+      const org = currentOrgs.find((o) => o.id === orgId);
       if (!org) return [];
       const memberId = org.member_id ?? null;
 
@@ -411,8 +462,11 @@ function App() {
         }
       }
 
-      // Show projects immediately with 0:00 so list appears right away
-      const initialProjects = data.map((p) => ({ ...p, total_seconds: 0 }));
+      // Show projects immediately, preserving total_seconds to avoid flashing to 0
+      const initialProjects = data.map((p) => {
+        const existing = useAppStore.getState().projects.find(sp => sp.id === p.id);
+        return { ...p, total_seconds: existing?.total_seconds || 0 };
+      });
       if (switchSeq !== undefined && orgSwitchSeqRef.current !== switchSeq) return [];
       setProjects(initialProjects);
       // Then update per-project stats in background without blocking UI
@@ -421,7 +475,14 @@ function App() {
           const total_seconds: number = await invoke("get_project_seconds", { projectId: p.id, memberId });
           if (switchSeq !== undefined && orgSwitchSeqRef.current !== switchSeq) return;
           const state = useAppStore.getState();
-          setProjects(state.projects.map((proj: Project) => proj.id === p.id ? { ...proj, total_seconds } : proj));
+          const existing = state.projects.find(sp => sp.id === p.id);
+          
+          // Ignore 0 if we already have a valid time (prevents rate-limit/network failures from resetting to 0)
+          if (total_seconds === 0 && (existing?.total_seconds || 0) > 0) return;
+          
+          if (total_seconds !== existing?.total_seconds) {
+            setProjects(state.projects.map((proj: Project) => proj.id === p.id ? { ...proj, total_seconds } : proj));
+          }
         } catch {
           // leave at 0
         }
@@ -558,6 +619,47 @@ function App() {
       }
     }
 
+    // Tampilkan pending update saat tracking berhenti
+    if (!newState && pendingUpdate) {
+      const pu = pendingUpdate;
+      setPendingUpdate(null);
+      setTimeout(() => {
+        promptUpdate(pu.version, pu.body ?? null, pu.install)
+          .catch(err => log(`[Updater] Failed to show pending update: ${err}`));
+      }, 1000); // Beri jeda singkat agar UI tracking berhenti dulu
+    }
+
+    // Linux preflight: warn if features may not work as expected (native dialog only)
+    if (newState && navigator.userAgent.toLowerCase().includes("linux")) {
+      const today = new Date().toISOString().split("T")[0];
+      const lastShown = localStorage.getItem("linux_preflight_date");
+      if (lastShown !== today) {
+        const reasons: string[] = [];
+        try {
+          const diagStr: string = await invoke("get_diagnostics");
+          const caps = JSON.parse(diagStr);
+          if (caps.session === "wayland") reasons.push("Wayland session detected");
+          if (!caps.evdev_permission) reasons.push("Keyboard/mouse activity tracking may be limited");
+          if (!caps.screenshot_supported) reasons.push("Screenshot capture may not work");
+          if (!caps.atspi_bus_available || !caps.atspi_enabled) reasons.push("Browser URL tracking may be limited");
+          if (caps.desktop === "gnome" && caps.session === "wayland") reasons.push("Active window detection may be limited");
+        } catch {
+          reasons.push("Linux capability detection failed");
+        }
+        if (reasons.length > 0) {
+          localStorage.setItem("linux_preflight_date", today);
+          const proceed = await ask(
+            `Some Linux features may not work as expected:\\n- ${reasons.join("\\n- ")}\\n\\nContinue tracking?`,
+            { title: "Linux Compatibility Notice", kind: "warning", okLabel: "Continue", cancelLabel: "Cancel" }
+          );
+          if (!proceed) {
+            setIsTracking(false);
+            return;
+          }
+        }
+      }
+    }
+
     await invoke("toggle_tracking", { enable: newState });
     await invoke("write_log", { message: newState ? "Tracking Started" : "Tracking Paused" });
 
@@ -566,17 +668,15 @@ function App() {
     // companion browser extension. We notify the user on the first timer
     // start of each day so they are aware, without being intrusive.
     if (newState && navigator.userAgent.toLowerCase().includes("linux")) {
-      const today = new Date().toISOString().split("T")[0]; // "YYYY-MM-DD"
+      const today = new Date().toISOString().split("T")[0];
       const lastShown = localStorage.getItem("linux_url_notice_date");
       if (lastShown !== today) {
         localStorage.setItem("linux_url_notice_date", today);
         try {
           await message(
             "Browser URL tracking on Linux requires a companion browser extension.\n" +
-            "Time tracking, screenshots, and app activity are working normally.\n\n" +
-            "Pelacakan URL browser di Linux memerlukan ekstensi browser pendamping.\n" +
-            "Pencatatan waktu, screenshot, dan aktivitas aplikasi tetap berjalan normal.",
-            { title: "Linux System Notice / Pemberitahuan Sistem Linux", kind: "info" }
+            "Time tracking, screenshots, and app activity are working normally.",
+            { title: "Linux System Notice", kind: "info" }
           );
         } catch {
           // Dialog plugin not available — silently skip
@@ -626,13 +726,25 @@ function App() {
   
   const handleIdleAction = async (result: "keep" | "discard" | "discard_resume" | "stop") => {
     setShowIdleModal(false);
+    const oldSeconds = useAppStore.getState().secondsElapsed;
     await invoke("handle_idle_result", { result });
     if (result === "discard" || result === "stop") {
+      await invoke("toggle_tracking", { enable: false });
       setIsTracking(false);
     }
-    // If discard, we might want to refresh the timer
     const newSeconds: number = await invoke("get_realtime_seconds");
     setSecondsElapsed(newSeconds);
+
+    // Propagate idle delta to the active project's total_seconds
+    const delta = newSeconds - oldSeconds;
+    if (delta > 0 && useAppStore.getState().selectedProjectId) {
+      const state = useAppStore.getState();
+      setProjects(state.projects.map((p: Project) =>
+        p.id === state.selectedProjectId
+          ? { ...p, total_seconds: Math.max(0, (p.total_seconds || 0) + delta) }
+          : p
+      ));
+    }
   };
 
   if (!isAuthenticated) {
@@ -695,11 +807,13 @@ function App() {
         <WaylandModal onClose={() => setShowWaylandModal(false)} />
       )}
 
+      {/*
       {showExtensionOnboarding && (
         <ExtensionOnboardingModal onClose={() => setShowExtensionOnboarding(false)} />
       )}
+      */}
 
-      {!isOnline && <OfflineIndicator />}
+      <OfflineIndicator />
     </div>
   );
 }

@@ -6,6 +6,12 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use crate::logging::log_event;
 
+static LAST_INPUT_ACTIVITY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn record_input_activity() {
+    LAST_INPUT_ACTIVITY.store(chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::SeqCst);
+}
+
 // 1. GNOME Mutter D-Bus Idle Monitor
 pub struct MutterIdleTracker {
     running: Arc<AtomicBool>,
@@ -254,12 +260,12 @@ impl TrackerPlugin for EvdevSoftwareIdleTracker {
         let tx_clone = tx.clone();
         
         let handle = std::thread::spawn(move || {
-            let mut sec_counter = 0;
             while running_clone.load(Ordering::SeqCst) {
-                // Usually the main aggregator or input hooks will reset this,
-                // but if not reset, this software loop increments by 1 every second.
-                let _ = tx_clone.send(TrackerEvent::IdleUpdated(sec_counter));
-                sec_counter += 1;
+                let now = chrono::Utc::now().timestamp();
+                let last = LAST_INPUT_ACTIVITY.load(Ordering::SeqCst);
+                let base = if last == 0 { now } else { last };
+                let idle = (now - base).max(0) as u32;
+                let _ = tx_clone.send(TrackerEvent::IdleUpdated(idle));
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         });

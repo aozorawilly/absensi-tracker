@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Absensi-Tracker"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "active-win-pos-rs",
  "aes-gcm",

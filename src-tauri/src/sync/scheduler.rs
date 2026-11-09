@@ -120,9 +120,7 @@ pub async fn perform_sync_with_context(
 
         // STEP B: Now read the authoritative total
         let org_id = state.organization_id.load(Ordering::SeqCst);
-        let server_total = if let Some(pid) = p_opt {
-            state.supabase.get_project_stats(&token, member_id, pid).await.ok()
-        } else if org_id != 0 {
+        let server_total = if org_id != 0 {
             state.supabase.get_org_stats(&token, member_id, org_id).await.ok()
         } else {
             None
@@ -141,7 +139,7 @@ pub async fn perform_sync_with_context(
                 }
             };
 
-            const SNAP_DOWN_TOLERANCE_SECONDS: i32 = 30;
+            const SNAP_DOWN_TOLERANCE_SECONDS: i32 = 60;
 
             // Safe Snapping Logic
             if is_tracking || !queue_is_empty {
@@ -196,6 +194,7 @@ pub async fn check_and_reset_if_new_day(state: &Arc<AppState>, handle: &AppHandl
         if let Some(pm) = state.persistence.lock().await.as_ref() {
             let mut ls = pm.load_state().unwrap_or_default();
             ls.last_update_date = today.clone();
+            ls.org_seconds.clear(); // Clear cached timer values for all orgs
             pm.save_state(&ls);
         }
 
@@ -228,8 +227,8 @@ pub async fn start_sync_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>
         check_and_reset_if_new_day(&state, &handle).await;
 
         perform_sync(&state, &counter, &handle).await;
-
-
+        
+        sync_tracking_settings(&state).await;
 
         let mut anything_flushed = false;
         
@@ -247,6 +246,35 @@ pub async fn start_sync_loop(state: Arc<AppState>, counter: Arc<ActivityCounter>
                 20..=90 => 30, // Stabilize at 30s when idle
                 _ => 30
             };
+        }
+    }
+}
+
+async fn sync_tracking_settings(state: &Arc<AppState>) {
+    if !state.is_tracking.load(Ordering::SeqCst) {
+        return;
+    }
+
+    if let Ok(token) = get_valid_token_or_refresh(state).await {
+        let m_id = state.member_id.load(Ordering::SeqCst);
+        let o_id = state.organization_id.load(Ordering::SeqCst);
+
+        if m_id != 0 && o_id != 0 {
+            if let Ok(new_settings) = state.supabase.get_tracking_settings(&token, m_id, o_id).await {
+                let mut current = state.current_tracking_settings.lock().await;
+                if *current != new_settings {
+                    log_event(&format!("Tracking settings changed dynamically to: {:?}", new_settings));
+                    *current = new_settings;
+                    
+                    let manager_opt = state.tracker_manager.lock().unwrap().clone();
+                    if let Some(manager) = manager_opt {
+                        manager.stop();
+                        if let Some(ext_state) = state.ext_state.lock().await.as_ref() {
+                            manager.start(ext_state.clone(), new_settings.0, new_settings.1);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -293,6 +321,10 @@ pub async fn start_screenshot_loop(state: Arc<AppState>, counter: Arc<ActivityCo
             let idle_secs = counter.idle_seconds.load(Ordering::SeqCst);
             let dialog_open = state.is_idle_dialog_open.load(Ordering::SeqCst);
             let is_currently_idle = dialog_open || idle_secs >= state.idle_threshold_seconds.load(Ordering::SeqCst);
+
+            if !is_tracking {
+                pending_shots.clear();
+            }
 
             if is_tracking && !is_currently_idle && member_id != 0 && org_id != 0 {
                 let now = chrono::Local::now();

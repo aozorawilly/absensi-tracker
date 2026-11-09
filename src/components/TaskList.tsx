@@ -4,13 +4,12 @@ import { TaskModel } from "../types";
 import { ask, message } from "@tauri-apps/plugin-dialog";
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-
-
+import { t } from "../utils/i18n";
 
 import { useAppStore } from "../store/useAppStore";
 
 interface TaskListProps {
-    onTaskSelect: (id: number) => void;
+    onTaskSelect: (id: number | null) => void;
     projectName: string;
     onToggleTracking: () => void;
     onLogout: () => void;
@@ -24,14 +23,30 @@ export function TaskList({
     onLogout, onQuit, onPreferences, onProjectNavigate
 }: TaskListProps) {
     const {
-        tasks, selectedTaskId, isTracking, email: userEmail,
-        selectedProjectId, setTasks: onTasksChange,
-        userNickname, recentProjects
+        tasks,
+        selectedTaskId,
+        isTracking,
+        userNickname,
+        email: userEmail,
+        selectedProjectId,
+        setTasks: onTasksChange,
+        recentProjects,
+        language
     } = useAppStore();
 
     const [showMenu, setShowMenu] = useState(false);
-    const [searchTemp, setSearchTemp] = useState("");
+    const [searchInputValue, setSearchInputValue] = useState("");
     const [searchActive, setSearchActive] = useState("");
+    const [isSearching, setIsSearching] = useState(false);
+
+    useEffect(() => {
+        setIsSearching(true);
+        const handler = setTimeout(() => {
+            setSearchActive(searchInputValue);
+            setIsSearching(false);
+        }, 600); // 600ms debounce
+        return () => clearTimeout(handler);
+    }, [searchInputValue]);
     const [newTaskName, setNewTaskName] = useState("");
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [editingTaskId, setEditingTaskId] = useState<number | null>(null);
@@ -71,13 +86,13 @@ export function TaskList({
         }
     });
 
-    const triggerSearch = () => {
-        setSearchActive(searchTemp);
-    };
-
     const handleCreateClick = async () => {
         if (!selectedProjectId) {
-            alert("Pilih project terlebih dahulu di sidebar.");
+            try {
+                await message(t(language, 'tasks', 'validationMsg'), { title: t(language, 'tasks', 'validationTitle'), kind: "warning" });
+            } catch {
+                window.alert(t(language, 'tasks', 'validationMsg'));
+            }
             return;
         }
         if (!newTaskName.trim()) {
@@ -89,7 +104,11 @@ export function TaskList({
             if (onTasksChange) onTasksChange([...tasks, newTask]);
             setNewTaskName("");
         } catch (err) {
-            alert("Gagal membuat task: " + String(err));
+            try {
+                await message(`${t(language, 'tasks', 'failedToCreate')} ${String(err)}`, { title: t(language, 'tasks', 'createTaskFailed'), kind: "error" });
+            } catch {
+                window.alert(`${t(language, 'tasks', 'failedToCreate')} ${String(err)}`);
+            }
         }
     };
 
@@ -108,15 +127,15 @@ export function TaskList({
         const taskName = taskToDelete ? taskToDelete.name : "this task";
 
         try {
-            const confirmed = await ask(`Are you sure you want to delete this task: ${taskName}?`, {
-                title: 'Confirm Delete',
+            const confirmed = await ask(t(language, 'tasks', 'deleteTaskPrompt').replace('{taskName}', taskName), {
+                title: t(language, 'tasks', 'confirmDelete'),
                 kind: 'warning',
             });
             if (!confirmed) return;
 
             await invoke("delete_task", { taskId });
             if (onTasksChange) onTasksChange(tasks.filter(t => t.id !== taskId));
-            if (selectedTaskId === taskId) onTaskSelect(0);
+            if (selectedTaskId === taskId) onTaskSelect(null);
         } catch (err) {
             console.error(err);
             const errorMsg = String(err);
@@ -145,20 +164,20 @@ export function TaskList({
             const update = await check();
             if (update) {
                 const confirmed = await ask(
-                    `Update ${update.version} is available. Release notes: ${update.body}`,
-                    { title: 'App Update Available', kind: 'info', okLabel: 'Update Now', cancelLabel: 'Later' }
+                    t(language, 'tasks', 'updateAvailableMsg').replace('{version}', update.version).replace('{body}', update.body || 'Minor update'),
+                    { title: t(language, 'tasks', 'updateAvailable'), kind: 'info', okLabel: t(language, 'tasks', 'yesInstall'), cancelLabel: t(language, 'tasks', 'later') }
                 );
                 if (confirmed) {
                     await update.downloadAndInstall();
                     await relaunch();
                 }
             } else {
-                await message("You are on the latest version.", { title: 'No Update Found', kind: 'info' });
+                await message(t(language, 'tasks', 'latestVersion'), { title: t(language, 'tasks', 'noUpdate'), kind: 'info' });
             }
         } catch (error) {
             console.error("Update check failed:", error);
             try {
-                await message(`Gagal mengecek update: ${error}. Catatan: Fitur update biasanya hanya berjalan di versi produksi (Installer), bukan saat mode development.`, { title: 'Update Error', kind: 'error' });
+                await message(`Failed to check for updates: ${error}\n\nNote: The update feature only works in production builds (Installer), not in development mode.`, { title: 'Update Check Failed', kind: 'error' });
             } catch (innerError) {
                 console.error("Failed to show error dialog:", innerError);
             }
@@ -227,24 +246,30 @@ export function TaskList({
         <div className="main-tasks">
             <header className="tasks-header">
                 <div className="header-info">
-                    <h1>Tasks</h1>
-                    <p>{projectName || "Select a project to see tasks"}</p>
+                    <h1>{t(language, 'tasks', 'header')}</h1>
+                    <p>{projectName || t(language, 'tasks', 'noProjectSelected')}</p>
                 </div>
                 <div className="header-actions">
                     <div className="search-container">
                         <input
                             type="text"
-                            placeholder="Search Tasks..."
-                            value={searchTemp}
-                            onChange={(e) => setSearchTemp(e.target.value)}
-                            onKeyDown={(e) => {
-                                if (e.key === 'Enter') triggerSearch();
-                            }}
+                            placeholder={t(language, 'tasks', 'searchTasks')}
+                            value={searchInputValue}
+                            onChange={(e) => setSearchInputValue(e.target.value)}
                         />
-                        <div className="search-icon" onClick={triggerSearch}>
-                            <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
-                                <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" />
-                            </svg>
+                        <div className="search-icon">
+                            {isSearching ? (
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" className="spinner-icon">
+                                    <circle cx="12" cy="12" r="10" strokeOpacity="0.25" />
+                                    <path d="M12 2v4M12 18v4M2 12h4M18 12h4" strokeOpacity="0.8">
+                                        <animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="1s" repeatCount="indefinite"/>
+                                    </path>
+                                </svg>
+                            ) : (
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                                    <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" />
+                                </svg>
+                            )}
                         </div>
                     </div>
                     <div className="action-menu-container" ref={menuRef}>
@@ -252,37 +277,36 @@ export function TaskList({
                         {showMenu && (
                             <div className="action-dropdown" onClick={() => setShowMenu(false)}>
                                 <div className="menu-item" onClick={() => { onToggleTracking(); setShowMenu(false); }}>
-                                    {isTracking ? "Stop Working" : "Start Working"}
+                                    {isTracking ? t(language, 'tasks', 'stopWorking') : t(language, 'tasks', 'startWorking')}
                                 </div>
-                                <div className="menu-item" onClick={() => setShowMenu(false)}>Add Time Note</div>
-                                <div className="menu-item" onClick={() => setShowMenu(false)}>Open Timer</div>
+                                {/* "Add Time Note" dan "Open Timer" disembunyikan — belum diimplementasikan */}
                                 <div className="menu-divider" />
-                                <div className="menu-item-info">Recent Projects</div>
+                                <div className="menu-item-info">{t(language, 'tasks', 'recentProjects')}</div>
                                 {recentProjects && recentProjects.length > 0 ? (
                                     recentProjects.map(rp => (
                                         <div
                                             key={rp.id}
                                             className="menu-item"
                                             onClick={() => { onProjectNavigate?.(rp.organization_id, rp.id); setShowMenu(false); }}
-                                            title={`${rp.org_name}'s ${rp.name}`}
+                                            title={`${rp.org_name} — ${rp.name}`}
                                         >
-                                            <span className="recent-proj-text">{rp.org_name}'s {rp.name}</span>
+                                            <span className="recent-proj-text">{rp.org_name} — {rp.name}</span>
                                         </div>
                                     ))
                                 ) : (
-                                    <div className="menu-item-info disabled">No recent projects</div>
+                                    <div className="menu-item-info disabled">{t(language, 'tasks', 'noRecentProjects')}</div>
                                 )}
                                 <div className="menu-divider" />
                                 <div className="menu-user-info">
-                                    <div className="signed-in-label">Signed in as {userNickname}</div>
+                                    <div className="signed-in-label">{t(language, 'tasks', 'signedInAs')} {userNickname}</div>
                                     <div className="user-email-text">{userEmail}</div>
                                 </div>
-                                <div className="menu-item" onClick={() => { onLogout(); setShowMenu(false); }}>Sign Out</div>
+                                <div className="menu-item" onClick={() => { onLogout(); setShowMenu(false); }}>{t(language, 'tasks', 'signOut')}</div>
                                 <div className="menu-divider" />
-                                <div className="menu-item" onClick={() => { onPreferences(); setShowMenu(false); }}>Preferences...</div>
-                                <div className="menu-item" onClick={() => { handleCheckUpdate(); setShowMenu(false); }}>Check for Updates</div>
+                                <div className="menu-item" onClick={() => { onPreferences(); setShowMenu(false); }}>{t(language, 'tasks', 'preferences')}</div>
+                                <div className="menu-item" onClick={() => { handleCheckUpdate(); setShowMenu(false); }}>{t(language, 'tasks', 'checkUpdates')}</div>
                                 <div className="menu-divider" />
-                                <div className="menu-item danger" onClick={() => { onQuit(); setShowMenu(false); }}>Quit App</div>
+                                <div className="menu-item danger" onClick={() => { onQuit(); setShowMenu(false); }}>{t(language, 'tasks', 'quit')}</div>
                             </div>
                         )}
                     </div>
@@ -292,7 +316,7 @@ export function TaskList({
             <div className="task-input-container">
                 <input
                     type="text"
-                    placeholder="Create a Task"
+                    placeholder={t(language, 'tasks', 'createTask')}
                     value={newTaskName}
                     onChange={(e) => setNewTaskName(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && handleCreateClick()}
@@ -303,13 +327,13 @@ export function TaskList({
             <div className="task-list-header-row" style={{ gridTemplateColumns: `minmax(150px, ${taskNameWidth}px) 140px 100px` }}>
                 <div className="header-col-task">
                     <button className="sort-header-btn" onClick={() => toggleSort('name')}>
-                        Task {sortArrow('name')}
+                        {t(language, 'tasks', 'task')} {sortArrow('name')}
                     </button>
                     <div className="col-resizer" onMouseDown={handleColMouseDown} />
                 </div>
                 <div className="header-col-created">
                     <button className="sort-header-btn" onClick={() => toggleSort('created_at')}>
-                        Created {sortArrow('created_at')}
+                        {t(language, 'tasks', 'createdAt')} {sortArrow('created_at')}
                     </button>
                 </div>
                 <div className="header-col-actions"></div>
@@ -321,7 +345,7 @@ export function TaskList({
                         <svg viewBox="0 0 24 24" width="80" height="80" fill="#e9ecef">
                             <path d="M19 3h-4.18C14.4 1.84 13.3 1 12 1s-2.4.84-2.82 2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 0c.55 0 1 .45 1 1s-.45 1-1 1-1-.45-1-1 .45-1 1-1zm2 14H7v-2h7v2zm3-4H7v-2h10v2zm0-4H7V7h10v2z" />
                         </svg>
-                        <p>{searchActive ? "No tasks matching search" : "You have no tasks assigned"}</p>
+                        <p>{searchActive ? t(language, 'tasks', 'noTaskMatch') : t(language, 'tasks', 'noTaskAssigned')}</p>
                     </div>
                 ) : (
                     <div className="task-items">
@@ -330,7 +354,7 @@ export function TaskList({
                                 <div
                                     key={task.id}
                                     className={`task-row ${selectedTaskId === task.id ? 'selected' : ''}`}
-                                    onClick={() => onTaskSelect(task.id)}
+                                    onClick={() => onTaskSelect(selectedTaskId === task.id ? null : task.id)}
                                 >
                                     <div className="task-row-content" style={{ gridTemplateColumns: `minmax(150px, ${taskNameWidth}px) 140px 100px` }}>
                                         <div className="task-col-name">
@@ -338,7 +362,7 @@ export function TaskList({
                                                 className={`inline-play-btn ${isTracking && selectedTaskId === task.id ? 'active' : ''}`}
                                                 onClick={(e) => {
                                                     e.stopPropagation();
-                                                    onTaskSelect(task.id);
+                                                    if (selectedTaskId !== task.id) onTaskSelect(task.id);
                                                     if (!isTracking) onToggleTracking();
                                                 }}
                                             >
@@ -391,12 +415,12 @@ export function TaskList({
                 <div className="modal-overlay" onClick={() => setShowCreateModal(false)}>
                     <div className="modal-content-small" onClick={(e) => e.stopPropagation()}>
                         <div className="modal-header">
-                            <h3>Add Task to project {projectName}</h3>
+                            <h3>{t(language, 'tasks', 'addTaskTo')} {projectName}</h3>
                             <button className="close-x" onClick={() => setShowCreateModal(false)}>&times;</button>
                         </div>
                         <div className="modal-body">
                             <div className="modal-form-group">
-                                <label>Task Name:</label>
+                                <label>{t(language, 'tasks', 'taskName')}:</label>
                                 <input
                                     autoFocus
                                     type="text"
@@ -412,8 +436,8 @@ export function TaskList({
                             </div>
                         </div>
                         <div className="modal-footer">
-                            <button className="cancel-btn" onClick={() => setShowCreateModal(false)}>Cancel</button>
-                            <button className="done-btn" onClick={() => { handleCreateClick(); setShowCreateModal(false); }}>Done</button>
+                            <button className="cancel-btn" onClick={() => setShowCreateModal(false)}>{t(language, 'tasks', 'cancel')}</button>
+                            <button className="done-btn" onClick={() => { handleCreateClick(); setShowCreateModal(false); }}>{t(language, 'tasks', 'done')}</button>
                         </div>
                     </div>
                 </div>

@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 
 interface PreferencesModalProps {
   onClose: () => void;
@@ -10,8 +11,10 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
   const [launchOnStartup, setLaunchOnStartup] = useState(true);
   const [startMinimized, setStartMinimized] = useState(false);
   const [minToTray, setMinToTray] = useState(true);
-  const [extStatus, setExtStatus] = useState<{ paired: boolean; last_url: string | null } | null>(null);
+  // const [extStatus, setExtStatus] = useState<{ paired: boolean; last_url: string | null } | null>(null);
+  const [appVersion, setAppVersion] = useState<string>("...");
 
+  /*
   const fetchExtStatus = useCallback(async () => {
     try {
       const s = await invoke<{ paired: boolean; last_url: string | null }>("check_extension_status");
@@ -20,8 +23,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
       setExtStatus({ paired: false, last_url: null });
     }
   }, []);
+  */
 
   useEffect(() => {
+    // Load version from Cargo.toml via Tauri runtime (stays in sync automatically)
+    getVersion().then(setAppVersion).catch(() => setAppVersion("unknown"));
+
     invoke("get_launch_on_startup")
       .then((val: any) => setLaunchOnStartup(val))
       .catch(err => console.error(err));
@@ -33,7 +40,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
       .catch(err => console.error(err));
   }, []);
 
-  // Poll extension status saat tab "data" aktif
+  // Poll extension status when the "data" tab is active
+  /*
   useEffect(() => {
     if (activePrefTab === "data") {
       void fetchExtStatus();
@@ -41,6 +49,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
       return () => clearInterval(interval);
     }
   }, [activePrefTab, fetchExtStatus]);
+  */
 
   const handleLaunchOnStartupToggle = async (val: boolean) => {
     setLaunchOnStartup(val);
@@ -137,13 +146,14 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
               <div>
                 <h3 style={{ fontSize: '15px', color: '#333', margin: '0 0 10px 0', fontWeight: 'bold' }}>Data collection attributes</h3>
                 <p style={{ fontSize: '13px', color: '#666', lineHeight: 1.5, margin: '0 0 15px 0' }}>
-                  This tracker automatically logs active applications (window title), keyboard & mouse counter levels, and visited URLs.
+                  This tracker automatically logs active applications (window title), keyboard &amp; mouse counter levels, and visited URLs.
                 </p>
                 <p style={{ fontSize: '13px', color: '#666', lineHeight: 1.5, margin: '0 0 20px 0' }}>
                   Screenshots are periodically captured and securely cached on the local drive before uploading.
                 </p>
 
                 {/* Extension Status Card */}
+                {/* 
                 <div style={{ borderTop: '1px solid #eee', paddingTop: '15px' }}>
                   <h4 style={{ fontSize: '14px', color: '#333', margin: '0 0 10px 0', fontWeight: 'bold' }}>Browser Extension</h4>
                   <div style={{
@@ -159,10 +169,10 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
                     <div style={{ flex: 1 }}>
                       <div style={{ fontSize: '13px', fontWeight: 600, color: '#333' }}>
                         {extStatus === null
-                          ? 'Memeriksa...'
+                          ? 'Checking...'
                           : extStatus.paired
-                            ? 'Terhubung'
-                            : 'Tidak terhubung'}
+                            ? 'Connected'
+                            : 'Not connected'}
                       </div>
                       {extStatus?.last_url && (
                         <div style={{ fontSize: '11px', color: '#888', marginTop: '2px',
@@ -173,9 +183,10 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
                     </div>
                   </div>
                   <p style={{ fontSize: '12px', color: '#999', margin: 0, lineHeight: 1.4 }}>
-                    Extension mengirimkan URL browser aktif secara real-time. Install via Preferences → Extension.
+                    Extension sends the active browser URL in real-time. Install via Preferences → Extension.
                   </p>
                 </div>
+                */}
               </div>
             )}
 
@@ -214,7 +225,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
                 <div style={{ borderTop: '1px solid #eee', paddingTop: '15px' }}>
                   <h4 style={{ fontSize: '14px', color: '#444', margin: '0 0 8px 0', fontWeight: 'bold' }}>Automatic start</h4>
                   <p style={{ fontSize: '13px', color: '#888', margin: 0, fontStyle: 'italic' }}>
-                    No auto start/stop rules have been defined.
+                    Coming Soon.
                   </p>
                 </div>
               </div>
@@ -222,7 +233,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
 
             {activePrefTab === "network" && (
               <div>
-                <h3 style={{ fontSize: '15px', color: '#333', margin: '0 0 10px 0', fontWeight: 'bold' }}>Network & Proxy</h3>
+                <h3 style={{ fontSize: '15px', color: '#333', margin: '0 0 10px 0', fontWeight: 'bold' }}>Network &amp; Proxy</h3>
                 <p style={{ fontSize: '13px', color: '#666', lineHeight: 1.5, margin: 0 }}>
                   The client connects directly to endpoints. Proxy auto-configuring is enabled by default.
                 </p>
@@ -232,7 +243,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ onClose }) =
             {activePrefTab === "about" && (
               <div style={{ textAlign: 'center', padding: '10px 0' }}>
                 <h3 style={{ fontSize: '18px', color: '#333', margin: '0 0 5px 0', fontWeight: 'bold' }}>Absensi Tracker</h3>
-                <p style={{ fontSize: '13px', color: '#888', margin: '0 0 15px 0' }}>v0.1.0 (Tauri 2 Distribution)</p>
+                <p style={{ fontSize: '13px', color: '#888', margin: '0 0 15px 0' }}>v{appVersion} (Tauri 2 Distribution)</p>
                 <p style={{ fontSize: '13px', color: '#555', margin: 0 }}>
                   Designed to streamline and automate workplace attendance.
                 </p>

@@ -52,10 +52,11 @@ pub trait TrackerPlugin: Send + Sync {
 pub struct TrackerManager {
     counter: Arc<ActivityCounter>,
     is_running: Arc<AtomicBool>,
-    event_tx: UnboundedSender<TrackerEvent>,
+    event_tx: std::sync::Mutex<UnboundedSender<TrackerEvent>>,
     event_rx: std::sync::Mutex<Option<UnboundedReceiver<TrackerEvent>>>,
     active_plugins: std::sync::Mutex<Vec<Arc<dyn TrackerPlugin>>>,
     health_thread: std::sync::Mutex<Option<JoinHandle<()>>>,
+    aggregator_running: Arc<AtomicBool>,
 }
 
 impl TrackerManager {
@@ -64,32 +65,53 @@ impl TrackerManager {
         Self {
             counter,
             is_running: Arc::new(AtomicBool::new(false)),
-            event_tx: tx,
+            event_tx: std::sync::Mutex::new(tx),
             event_rx: std::sync::Mutex::new(Some(rx)),
             active_plugins: std::sync::Mutex::new(Vec::new()),
             health_thread: std::sync::Mutex::new(None),
+            aggregator_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn start(&self, ext_state: Arc<crate::server::ExtensionState>) {
+    pub fn start(&self, ext_state: Arc<crate::server::ExtensionState>, record_activity: bool, track_apps_urls: bool) {
         if self.is_running.swap(true, Ordering::SeqCst) {
             log_event("TrackerManager: Already running.");
             return;
         }
 
         log_event("TrackerManager: Starting event aggregator and plugins...");
-        
+
+        // Buat channel baru setiap kali start() dipanggil.
+        // Ini memastikan aggregator loop SELALU fresh setelah stop-start cycle.
+        // Thread aggregator lama akan berhenti sendiri ketika aggregator_running = false.
+        let (new_tx, new_rx) = unbounded_channel::<TrackerEvent>();
+        {
+            let mut tx_guard = self.event_tx.lock().unwrap();
+            *tx_guard = new_tx;
+        }
+        {
+            let mut rx_guard = self.event_rx.lock().unwrap();
+            *rx_guard = Some(new_rx);
+        }
+
+        // Ambil rx dari slot yang baru saja diisi
         let mut rx_opt = self.event_rx.lock().unwrap();
         let mut rx = match rx_opt.take() {
             Some(r) => r,
             None => {
-                log_event("TrackerManager Error: Event receiver already consumed!");
+                log_event("TrackerManager Error: Event receiver unexpectedly missing after channel creation!");
                 return;
             }
         };
+        drop(rx_opt);
 
-        // Spawns Event Aggregator loop
-        let is_running_clone = self.is_running.clone();
+        // Stop aggregator lama (jika ada)
+        self.aggregator_running.store(false, Ordering::SeqCst);
+        // Tandai aggregator baru sebagai running
+        self.aggregator_running.store(true, Ordering::SeqCst);
+        let aggregator_flag = self.aggregator_running.clone();
+
+        // Spawns Event Aggregator loop FOREVER (or until channel disconnected / flag false)
         let counter_clone = self.counter.clone();
         
         std::thread::spawn(move || {
@@ -97,14 +119,21 @@ impl TrackerManager {
             let mut last_mouse_sec: i64 = 0;
             let mut last_combined_sec: i64 = 0;
             
-            while is_running_clone.load(Ordering::SeqCst) {
-                if let Ok(event) = rx.try_recv() {
-                    if !counter_clone.is_tracking.load(Ordering::SeqCst) {
-                        continue;
-                    }
+            loop {
+                // Hentikan loop kalau flag sudah dimatikan (start() dipanggil lagi)
+                if !aggregator_flag.load(Ordering::SeqCst) {
+                    log_event("TrackerManager: Aggregator exiting (superseded by new start).");
+                    break;
+                }
+                match rx.try_recv() {
+                    Ok(event) => {
+                        if !counter_clone.is_tracking.load(Ordering::SeqCst) {
+                            continue;
+                        }
                     let mut has_input = false;
                     match event {
                         TrackerEvent::KeyboardActive(count) => {
+                            crate::tracker::idle::record_input_activity();
                             counter_clone.keys_count.fetch_add(count as i32, Ordering::SeqCst);
                             counter_clone.idle_seconds.store(0, Ordering::SeqCst);
                             let current_sec = chrono::Utc::now().timestamp();
@@ -115,6 +144,7 @@ impl TrackerManager {
                             has_input = true;
                         }
                         TrackerEvent::MouseActive { clicks, moves: _ } => {
+                            crate::tracker::idle::record_input_activity();
                             if clicks > 0 {
                                 counter_clone.clicks_count.fetch_add(clicks as i32, Ordering::SeqCst);
                             }
@@ -210,17 +240,23 @@ impl TrackerManager {
                             last_combined_sec = current_sec;
                         }
                     }
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    } // closes Ok(event) => {
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        log_event("TrackerManager: Event aggregator channel disconnected. Exiting loop.");
+                        break;
+                    }
                 }
             }
         });
 
-        // Initialize and start plugins
-        self.initialize_and_start_plugins(ext_state);
+        // Initialize and start plugins (gunakan tx terbaru)
+        self.initialize_and_start_plugins(ext_state, record_activity, track_apps_urls);
 
         // Supervisor loop every 30s
-        let manager_tx = self.event_tx.clone();
+        let manager_tx = self.event_tx.lock().unwrap().clone();
         let is_running_h = self.is_running.clone();
         let active_plugins_h = self.active_plugins.lock().unwrap().clone();
         let handle = std::thread::spawn(move || {
@@ -246,29 +282,33 @@ impl TrackerManager {
         *self.health_thread.lock().unwrap() = Some(handle);
     }
 
-    #[allow(dead_code)]
     pub fn stop(&self) {
         if !self.is_running.swap(false, Ordering::SeqCst) {
             return;
         }
         log_event("TrackerManager: Stopping all workers and plugins...");
-        let plugins = self.active_plugins.lock().unwrap();
+        // Sinyal ke aggregator thread untuk berhenti
+        self.aggregator_running.store(false, Ordering::SeqCst);
+        let mut plugins = self.active_plugins.lock().unwrap();
         for p in plugins.iter() {
             let _ = p.stop();
         }
+        plugins.clear();
     }
 
-    fn initialize_and_start_plugins(&self, ext_state: Arc<crate::server::ExtensionState>) {
-        let caps = permissions::get_capabilities();
+    fn initialize_and_start_plugins(&self, ext_state: Arc<crate::server::ExtensionState>, record_activity: bool, track_apps_urls: bool) {
+        let _caps = permissions::get_capabilities();
         let mut active = self.active_plugins.lock().unwrap();
         active.clear();
+        // Ambil tx terbaru untuk dikirim ke plugin
+        let current_tx = self.event_tx.lock().unwrap().clone();
 
         #[cfg(target_os = "windows")]
         {
-            let chosen = windows::active_plugins(ext_state);
+            let chosen = windows::active_plugins(ext_state, record_activity, track_apps_urls);
             for p in chosen {
                 log_event(&format!("TrackerManager: Selecting active plugin '{}'", p.name()));
-                match p.start(self.event_tx.clone()) {
+                match p.start(current_tx.clone()) {
                     Ok(_) => {
                         log_event(&format!("TrackerManager: Successfully started '{}'", p.name()));
                         active.push(p);
@@ -315,11 +355,11 @@ impl TrackerManager {
                 Arc::new(linux::browser_atspi::AtSpiBrowserTracker::new(ext_state)),
             ];
 
-            let kb = select_best_plugin(&candidates, "keyboard", caps);
-            let ms = select_best_plugin(&candidates, "mouse", caps);
+            let kb = if record_activity { select_best_plugin(&candidates, "keyboard", caps) } else { None };
+            let ms = if record_activity { select_best_plugin(&candidates, "mouse", caps) } else { None };
             let ss = select_best_plugin(&candidates, "screenshot", caps);
             let id = select_best_plugin(&candidates, "idle", caps);
-            let aw = select_best_plugin(&candidates, "window", caps);
+            let aw = if track_apps_urls { select_best_plugin(&candidates, "window", caps) } else { None };
             let mut chosen = Vec::new();
             if let Some(p) = kb { chosen.push(p); }
             if let Some(p) = ms { chosen.push(p); }
@@ -329,15 +369,17 @@ impl TrackerManager {
             
             // For browsers, we want ALL supported plugins to run concurrently
             // because arbitration is handled inside the event aggregator.
-            for p in candidates.iter() {
-                if p.name().to_lowercase().contains("browser") && p.is_supported(caps) {
-                    chosen.push(p.clone());
+            if track_apps_urls {
+                for p in candidates.iter() {
+                    if p.name().to_lowercase().contains("browser") && p.is_supported(caps) {
+                        chosen.push(p.clone());
+                    }
                 }
             }
 
             for p in chosen {
                 log_event(&format!("TrackerManager: Selecting active plugin '{}'", p.name()));
-                match p.start(self.event_tx.clone()) {
+                match p.start(current_tx.clone()) {
                     Ok(_) => {
                         log_event(&format!("TrackerManager: Successfully started '{}'", p.name()));
                         active.push(p);

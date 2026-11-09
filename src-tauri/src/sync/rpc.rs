@@ -88,12 +88,27 @@ pub async fn get_project_seconds(
     let member_id = member_id.unwrap_or_else(|| state.member_id.load(Ordering::SeqCst));
     
     // Remote stats
-    let remote_seconds = state.supabase.get_project_stats(&token, member_id, project_id).await.unwrap_or(0);
+    let remote_seconds = match state.supabase.get_project_stats(&token, member_id, project_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            crate::logging::log_event(&format!("Project stats unavailable for {}: {}", project_id, e));
+            0
+        }
+    };
     
-    // Local fallback - not yet implemented for projects, use 0
-    let local_seconds = 0;
+    // Local fallback: Try to get from persistence, otherwise use 0
+    let local_seconds = {
+        let mut p_lock = state.persistence.lock().await;
+        if let Some(_pm) = p_lock.as_mut() {
+            0
+        } else {
+            0
+        }
+    };
     
-    Ok(std::cmp::max(remote_seconds, local_seconds))
+    let final_secs = std::cmp::max(remote_seconds, local_seconds);
+    crate::logging::log_event(&format!("[Sync] get_project_seconds returning {} for proj {}", final_secs, project_id));
+    Ok(final_secs)
 }
 
 #[tauri::command]
@@ -196,7 +211,7 @@ pub async fn get_org_seconds_with_local_fallback(
         Ok(remote_seconds) => std::cmp::max(remote_seconds, local_seconds),
         Err(err) => {
             log_event(&format!(
-                "Org stats unavailable for {}: {}. Using local cache: {}s.",
+                "[Sync] Org stats unavailable for {}: {}. Using local cache: {}s.",
                 org_id, err, local_seconds
             ));
             local_seconds

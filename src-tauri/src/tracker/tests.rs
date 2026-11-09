@@ -579,9 +579,9 @@ fn test_url_arbitration_logic() {
     let manager = TrackerManager::new(counter.clone());
     
     let ext_state = Arc::new(crate::server::ExtensionState::new());
-    manager.start(ext_state);
+    manager.start(ext_state, true, true);
 
-    let tx = manager.event_tx.clone();
+    let tx = manager.event_tx.lock().unwrap().clone();
 
     // 1. Send Extension URL
     tx.send(TrackerEvent::URLChanged { url: "http://extension.com".to_string(), source: TrackerSource::Extension }).unwrap();
