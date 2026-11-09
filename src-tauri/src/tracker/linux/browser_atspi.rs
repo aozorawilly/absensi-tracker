@@ -39,9 +39,9 @@ impl TrackerPlugin for AtSpiBrowserTracker {
             return Ok(());
         }
 
-        let _running_clone = self.running.clone();
-        let _tx_clone = tx.clone();
-        let _ext_state_clone = self.ext_state.clone();
+        let running_clone = self.running.clone();
+        let tx_clone = tx.clone();
+        let ext_state_clone = self.ext_state.clone();
 
         let handle = std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {

@@ -1,10 +1,11 @@
-use std::time::Duration;
-use std::thread;
-use crate::logging::log_event;
-
 pub fn start_memory_trimmer() {
     #[cfg(target_os = "windows")]
-    thread::spawn(|| {
+    {
+        use std::time::Duration;
+        use std::thread;
+        use crate::logging::log_event;
+
+        thread::spawn(move || {
         log_event("[Memory] Starting periodic memory trimmer (30s interval)");
         loop {
             thread::sleep(Duration::from_secs(30));
@@ -18,5 +19,6 @@ pub fn start_memory_trimmer() {
                 EmptyWorkingSet(GetCurrentProcess());
             }
         }
-    });
+        });
+    }
 }

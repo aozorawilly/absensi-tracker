@@ -297,7 +297,7 @@ impl TrackerManager {
     }
 
     fn initialize_and_start_plugins(&self, ext_state: Arc<crate::server::ExtensionState>, record_activity: bool, track_apps_urls: bool) {
-        let _caps = permissions::get_capabilities();
+        let caps = permissions::get_capabilities();
         let mut active = self.active_plugins.lock().unwrap();
         active.clear();
         // Ambil tx terbaru untuk dikirim ke plugin
