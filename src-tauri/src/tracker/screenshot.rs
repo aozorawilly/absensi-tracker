@@ -321,7 +321,7 @@ impl ScreenshotCapturerSpecific for PortalScreenshotCapturer {
                 let uri_owned = results.get("uri")
                     .ok_or_else(|| "Portal Response missing 'uri' in results dict".to_string())?;
 
-                let uri_str: String = zbus::zvariant::Value::try_from(uri_owned.clone())
+                let uri_str: String = zbus::zvariant::Value::try_from(uri_owned)
                     .ok()
                     .and_then(|v| match v {
                         zbus::zvariant::Value::Str(s) => Some(s.to_string()),

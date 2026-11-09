@@ -3,7 +3,7 @@ use crate::tracker::permissions::SystemCapabilities;
 use tokio::sync::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use device_query::{DeviceQuery, DeviceState};
+
 
 pub struct EvdevMouseTracker {
     running: Arc<AtomicBool>,

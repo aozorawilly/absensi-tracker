@@ -1,16 +1,19 @@
 use crate::tracker::{TrackerEvent, TrackerPlugin, TrackerSource};
 use crate::tracker::permissions::SystemCapabilities;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "windows"))]
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use crate::logging::log_event;
 
+#[cfg(not(target_os = "windows"))]
 pub struct AtSpiBrowserTracker {
     running: Arc<AtomicBool>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     ext_state: Arc<crate::server::ExtensionState>,
 }
 
+#[cfg(not(target_os = "windows"))]
 impl AtSpiBrowserTracker {
     pub fn new(ext_state: Arc<crate::server::ExtensionState>) -> Self {
         Self {
@@ -21,6 +24,7 @@ impl AtSpiBrowserTracker {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl TrackerPlugin for AtSpiBrowserTracker {
     fn name(&self) -> &'static str {
         "Browser_AT_SPI_Tracker"

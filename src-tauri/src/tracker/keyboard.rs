@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use crate::logging::log_event;
-use device_query::{DeviceQuery, DeviceState};
+
 
 pub struct EvdevKeyboardTracker {
     running: Arc<AtomicBool>,

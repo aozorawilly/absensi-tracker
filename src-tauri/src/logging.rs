@@ -1,5 +1,8 @@
+#[cfg(debug_assertions)]
 use chrono::Local;
+#[cfg(debug_assertions)]
 use std::fs::OpenOptions;
+#[cfg(debug_assertions)]
 use std::io::Write;
 use tauri::Manager;
 
@@ -21,6 +24,7 @@ fn get_log_path() -> PathBuf {
 }
 
 pub fn log_event(message: &str) {
+    let _ = &message;
     #[cfg(debug_assertions)]
     {
         let important_keywords = [
