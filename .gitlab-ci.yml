@@ -54,6 +54,7 @@ build_linux:
     name: "absensi-tracker-build-$CI_COMMIT_REF_NAME"
     expire_in: 1 month
     paths:
+      - src-tauri/target/release/Absensi-Tracker
       - src-tauri/target/release/app-desktop
       - src-tauri/target/release/tauri-app
       - src-tauri/target/release/bundle/
@@ -182,7 +183,9 @@ package_arch:
     - mkdir -p arch/usr/bin
 
     - |
-      if [ -f src-tauri/target/release/app-desktop ]; then
+      if [ -f src-tauri/target/release/Absensi-Tracker ]; then
+        cp src-tauri/target/release/Absensi-Tracker arch/usr/bin/absensi-tracker
+      elif [ -f src-tauri/target/release/app-desktop ]; then
         cp src-tauri/target/release/app-desktop arch/usr/bin/absensi-tracker
       else
         cp src-tauri/target/release/tauri-app arch/usr/bin/absensi-tracker
