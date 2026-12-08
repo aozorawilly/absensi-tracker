@@ -962,59 +962,23 @@ impl SupabaseClient {
         }
     }
 
-    pub async fn get_org_stats(&self, token: &str, member_id: i64, org_id: i64) -> Result<i32, String> {
+    pub async fn get_org_stats(&self, token: &str, member_id: i64, _org_id: i64) -> Result<i32, String> {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let time_entries_total = self
-            .get_time_entries_stats(token, member_id, &today, None)
-            .await
-            .unwrap_or(0);
-        let activities_total = self
-            .get_activities_stats(token, member_id, &today, None)
-            .await
-            .unwrap_or(0);
-
-        let mut activity_total = 0;
-        for project in self.get_projects_for_member(token, member_id, org_id).await.unwrap_or_default() {
-            activity_total += self
-                .get_activity_log_stats(token, member_id, &today, Some(project.id))
-                .await
-                .unwrap_or(0);
-        }
-
-        Ok(time_entries_total.max(activities_total).max(activity_total))
+        self.get_activities_stats(token, member_id, &today, None).await
     }
 
     pub async fn get_project_stats(&self, token: &str, member_id: i64, project_id: i64) -> Result<i32, String> {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let time_entries_total = match self.get_time_entries_stats(token, member_id, &today, Some(project_id)).await {
-            Ok(v) => v,
-            Err(e) => {
-                crate::logging::log_event(&format!("get_time_entries_stats error for proj {}: {}", project_id, e));
-                0
-            }
-        };
-        let activities_total = match self.get_activities_stats(token, member_id, &today, Some(project_id)).await {
-            Ok(v) => v,
-            Err(e) => {
-                crate::logging::log_event(&format!("get_activities_stats error for proj {}: {}", project_id, e));
-                0
-            }
-        };
-        let activity_total = match self.get_activity_log_stats(token, member_id, &today, Some(project_id)).await {
-            Ok(v) => v,
-            Err(e) => {
-                crate::logging::log_event(&format!("get_activity_log_stats error for proj {}: {}", project_id, e));
-                0
-            }
-        };
+        let activities_total = self
+            .get_activities_stats(token, member_id, &today, Some(project_id))
+            .await?;
 
-        let max_total = time_entries_total.max(activities_total).max(activity_total);
         crate::logging::log_event(&format!(
-            "[Sync] Project {} stats: time_entries={}, activities={}, activity_logs={}, max={}",
-            project_id, time_entries_total, activities_total, activity_total, max_total
+            "[Sync] Project {} stats: activities={}",
+            project_id, activities_total
         ));
 
-        Ok(max_total)
+        Ok(activities_total)
     }
 
     async fn get_activities_stats(
@@ -1194,6 +1158,8 @@ pub struct AppState {
     /// Unix timestamp (seconds UTC) when the current session started.
     /// 0 means no active session.
     pub current_session_start_ts: std::sync::atomic::AtomicI64,
+    /// Whether the active session's initial `time_entries` row has been synced to Supabase.
+    pub active_session_synced: std::sync::atomic::AtomicBool,
 }
 
 

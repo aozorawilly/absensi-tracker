@@ -21,7 +21,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
 
     setIsLoggingIn(true);
     setError("");
-    
+
     try {
       const result: any = await invoke("login", { email, password });
       await invoke("write_log", { message: `User logged in: ${email}` });
@@ -37,7 +37,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
       onLoginSuccess(email, nickname, orgs);
     } catch (err: any) {
       setError(t(language, 'login', 'failed'));
-      try { await invoke("logout"); } catch (_) {}
+      try { await invoke("logout"); } catch (_) { }
       await invoke("write_log", { message: `Login failure: ${String(err)}` });
     } finally {
       setIsLoggingIn(false);
@@ -47,7 +47,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   return (
     <div className="login-container" style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center', background: '#f8f9fa' }}>
       <div className="login-card" style={{ background: 'white', padding: '40px', borderRadius: '8px', boxShadow: '0 4px 12px rgba(0,0,0,0.1)', width: '400px' }}>
-        <h1 style={{ marginBottom: '20px', textAlign: 'center' }}>Absensi Tracker</h1>
+        <h1 style={{ marginBottom: '20px', textAlign: 'center' }}>TeamLog Tracker</h1>
         <form onSubmit={handleLogin}>
           <div style={{ marginBottom: '15px' }}>
             <label style={{ display: 'block', fontSize: '12px', color: '#666' }}>{t(language, 'login', 'email')}</label>

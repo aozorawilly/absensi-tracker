@@ -6,6 +6,18 @@ use crate::persistence::VaultManager;
 use std::sync::Arc;
 use tauri::State;
 
+fn clear_user_local_fields(ls: &mut crate::persistence::LocalState) {
+    ls.org_seconds.clear();
+    ls.last_org_id = None;
+    ls.last_org_name = None;
+    ls.last_project_id = None;
+    ls.last_project_name = None;
+    ls.active_org_id = None;
+    ls.active_project_id = None;
+    ls.is_tracking_running = false;
+    ls.timer_last_updated = None;
+}
+
 #[tauri::command]
 pub async fn login(
     email: String,
@@ -34,11 +46,19 @@ pub async fn login(
         let expires_in = result.get("expires_in").and_then(|e| e.as_i64()).unwrap_or(3600);
         let expires_at = chrono::Utc::now().timestamp() + expires_in;
 
-                // Save to persistence
+        // Save to persistence (isolate cache per account)
         {
             let p_lock = state.persistence.lock().await;
             if let Some(pm) = p_lock.as_ref() {
                 let mut ls = pm.load_state().unwrap_or_default();
+                let is_different_user = ls.last_user_id.as_deref() != Some(user_id);
+                if is_different_user {
+                    clear_user_local_fields(&mut ls);
+                    pm.clear_user_session_cache();
+                }
+                if ls.last_update_date.is_empty() {
+                    ls.last_update_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                }
                 // ls.auth_token is skipped and won't be serialized to local_cache
                 ls.last_user_id = Some(user_id.to_string());
                 ls.user_email = Some(email.clone());
@@ -59,6 +79,8 @@ pub async fn login(
         state.project_id.store(0, std::sync::atomic::Ordering::SeqCst);
         state.task_id.store(0, std::sync::atomic::Ordering::SeqCst);
         state.timer_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
+        state.slot_seconds_sent.lock().unwrap().clear();
+        state.active_session_synced.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     Ok(result)
@@ -89,7 +111,7 @@ pub async fn logout(
         ).await;
     }
 
-        // 3. Clear persistent and memory state
+    // 3. Clear persistent and memory state
     {
         let p_lock = state.persistence.lock().await;
         if let Some(pm) = p_lock.as_ref() {
@@ -97,7 +119,9 @@ pub async fn logout(
             ls.last_user_id = None;
             ls.user_email = None;
             ls.user_nickname = None;
+            clear_user_local_fields(&mut ls);
             pm.save_state(&ls);
+            pm.clear_user_session_cache();
             
             // Delete from Vault
             let _ = VaultManager::delete_token("auth_token");
@@ -111,11 +135,17 @@ pub async fn logout(
         *auth = None;
         *user = None;
     }
+    *state.current_session_uuid.lock().await = String::new();
+    state.current_session_start_ts.store(0, std::sync::atomic::Ordering::SeqCst);
+    state.active_session_synced.store(false, std::sync::atomic::Ordering::SeqCst);
     state.member_id.store(0, std::sync::atomic::Ordering::SeqCst);
     state.organization_id.store(0, std::sync::atomic::Ordering::SeqCst);
     state.project_id.store(0, std::sync::atomic::Ordering::SeqCst);
     state.task_id.store(0, std::sync::atomic::Ordering::SeqCst);
     state.timer_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
+    state.slot_seconds_sent.lock().unwrap().clear();
+    counter.tracked_seconds_since_sync.store(0, std::sync::atomic::Ordering::SeqCst);
+    counter.idle_seconds.store(0, std::sync::atomic::Ordering::SeqCst);
 
     log_event("User logged out. Progress synced and session cleared.");
     Ok(())

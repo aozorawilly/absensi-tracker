@@ -228,6 +228,71 @@ async fn set_active_org(
     Ok(m_id)
 }
 
+async fn finalize_open_session(
+    state: &Arc<AppState>,
+    counter: &Arc<ActivityCounter>,
+    context_label: &str,
+) {
+    let session_uuid = state.current_session_uuid.lock().await.clone();
+    let start_ts = state.current_session_start_ts.load(Ordering::SeqCst);
+
+    if session_uuid.is_empty() || start_ts <= 0 {
+        return;
+    }
+
+    // Clear active session immediately so a subsequent start generates a fresh UUID
+    *state.current_session_uuid.lock().await = String::new();
+    state.current_session_start_ts.store(0, Ordering::SeqCst);
+    state.active_session_synced.store(false, Ordering::SeqCst);
+
+    let starts_at = chrono::TimeZone::timestamp_opt(&chrono::Utc, start_ts, 0)
+        .single()
+        .unwrap_or_else(chrono::Utc::now);
+    let stops_at = chrono::Utc::now();
+    let focus = counter.tracked_seconds_since_sync.load(Ordering::SeqCst);
+    let m_id = state.member_id.load(Ordering::SeqCst);
+    let p_id = state.project_id.load(Ordering::SeqCst);
+    let p_opt = if p_id != 0 { Some(p_id) } else { None };
+
+    if m_id == 0 {
+        crate::logging::log_event(&format!(
+            "[TimeEntry] {} finalize skipped: member_id is 0",
+            context_label
+        ));
+        return;
+    }
+
+    match get_valid_token_or_refresh(state).await {
+        Ok(tok) => {
+            if let Err(e) = state
+                .supabase
+                .upsert_time_entry(
+                    &tok,
+                    m_id,
+                    p_opt,
+                    &session_uuid,
+                    starts_at,
+                    Some(stops_at),
+                    focus,
+                    0,
+                )
+                .await
+            {
+                crate::logging::log_event(&format!(
+                    "[TimeEntry] {} finalize failed: {}",
+                    context_label, e
+                ));
+            }
+        }
+        Err(e) => {
+            crate::logging::log_event(&format!(
+                "[TimeEntry] {} finalize failed (token refresh): {}",
+                context_label, e
+            ));
+        }
+    }
+}
+
 #[tauri::command]
 async fn toggle_tracking(
     enable: bool,
@@ -252,7 +317,7 @@ async fn toggle_tracking(
         
         let manager_opt = state.tracker_manager.lock().unwrap().clone();
         if let Some(manager) = manager_opt {
-            let token = state.auth_token.lock().await.clone().unwrap_or_default();
+            let token = get_valid_token_or_refresh(state.inner()).await.unwrap_or_default();
             let m_id = state.member_id.load(Ordering::SeqCst);
             let o_id = state.organization_id.load(Ordering::SeqCst);
             
@@ -267,40 +332,8 @@ async fn toggle_tracking(
             manager.start(ext_state.inner().clone(), record_activity, track_apps_urls);
         }
 
-        // --- Phase A.3: Create time_entry session on START ---
         // First, finalize any existing open session before starting a new one (prevents orphaned NULL stops_at rows)
-        {
-            let old_uuid = state.current_session_uuid.lock().await.clone();
-            let old_start_ts = state.current_session_start_ts.load(Ordering::SeqCst);
-
-            if !old_uuid.is_empty() && old_start_ts > 0 {
-                let starts_at = chrono::TimeZone::timestamp_opt(&chrono::Utc, old_start_ts, 0)
-                    .single()
-                    .unwrap_or_else(chrono::Utc::now);
-                let stops_at = chrono::Utc::now();
-                let focus = counter.tracked_seconds_since_sync.load(Ordering::SeqCst);
-                let token_opt = state.auth_token.lock().await.clone();
-                let m_id = state.member_id.load(Ordering::SeqCst);
-                let p_id = state.project_id.load(Ordering::SeqCst);
-                let p_opt = if p_id != 0 { Some(p_id) } else { None };
-
-                if let Some(tok) = token_opt {
-                    if m_id != 0 {
-                        let sb = state.supabase.clone();
-                        let uuid_clone = old_uuid.clone();
-                        if let Err(e) = sb.upsert_time_entry(
-                            &tok, m_id, p_opt, &uuid_clone,
-                            starts_at, Some(stops_at), focus, 0
-                        ).await {
-                            crate::logging::log_event(&format!("[TimeEntry] PRE-START finalize failed: {}", e));
-                        }
-                    }
-                }
-
-                *state.current_session_uuid.lock().await = String::new();
-                state.current_session_start_ts.store(0, Ordering::SeqCst);
-            }
-        }
+        finalize_open_session(state.inner(), counter.inner(), "PRE-START").await;
 
         // --- Phase A.3: Create time_entry session on START ---
         {
@@ -308,25 +341,41 @@ async fn toggle_tracking(
             let now_ts = chrono::Utc::now();
             *state.current_session_uuid.lock().await = new_uuid.clone();
             state.current_session_start_ts.store(now_ts.timestamp(), Ordering::SeqCst);
+            state.active_session_synced.store(false, Ordering::SeqCst);
 
-            let token_opt = state.auth_token.lock().await.clone();
-            let m_id = state.member_id.load(Ordering::SeqCst);
-            let p_id = state.project_id.load(Ordering::SeqCst);
-            let p_opt = if p_id != 0 { Some(p_id) } else { None };
+            let state_clone = state.inner().clone();
+            tauri::async_runtime::spawn(async move {
+                let m_id = state_clone.member_id.load(Ordering::SeqCst);
+                if m_id == 0 {
+                    crate::logging::log_event("[TimeEntry] START upsert deferred: member_id is 0 (will retry on sync)");
+                    return;
+                }
 
-            if let Some(tok) = token_opt {
-                if m_id != 0 {
-                    let sb = state.supabase.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(e) = sb.upsert_time_entry(
+                let p_id = state_clone.project_id.load(Ordering::SeqCst);
+                let p_opt = if p_id != 0 { Some(p_id) } else { None };
+
+                match get_valid_token_or_refresh(&state_clone).await {
+                    Ok(tok) => {
+                        match state_clone.supabase.upsert_time_entry(
                             &tok, m_id, p_opt, &new_uuid,
                             now_ts, None, 0, 0
                         ).await {
-                            crate::logging::log_event(&format!("[TimeEntry] START upsert failed: {}", e));
+                            Ok(()) => {
+                                let active_uuid = state_clone.current_session_uuid.lock().await;
+                                if *active_uuid == new_uuid {
+                                    state_clone.active_session_synced.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            Err(e) => {
+                                crate::logging::log_event(&format!("[TimeEntry] START upsert failed (will retry on sync): {}", e));
+                            }
                         }
-                    });
+                    }
+                    Err(e) => {
+                        crate::logging::log_event(&format!("[TimeEntry] START upsert failed (token refresh, will retry on sync): {}", e));
+                    }
                 }
-            }
+            });
         }
     } else {
         let manager_opt = state.tracker_manager.lock().unwrap().clone();
@@ -353,37 +402,7 @@ async fn toggle_tracking(
         );
 
         // --- Phase A.3: Finalize time_entry session on STOP ---
-        {
-            let session_uuid = state.current_session_uuid.lock().await.clone();
-            let start_ts = state.current_session_start_ts.load(Ordering::SeqCst);
-
-            if !session_uuid.is_empty() && start_ts > 0 {
-                let starts_at = chrono::TimeZone::timestamp_opt(&chrono::Utc, start_ts, 0)
-                    .single()
-                    .unwrap_or_else(chrono::Utc::now);
-                let stops_at = chrono::Utc::now();
-                let focus = counter.tracked_seconds_since_sync.load(Ordering::SeqCst);
-                let token_opt = state.auth_token.lock().await.clone();
-                let m_id = state.member_id.load(Ordering::SeqCst);
-
-                if let Some(tok) = token_opt {
-                    if m_id != 0 {
-                        let sb = state.supabase.clone();
-                        let uuid_clone = session_uuid.clone();
-                        if let Err(e) = sb.upsert_time_entry(
-                            &tok, m_id, if old_project_id != 0 { Some(old_project_id) } else { None },
-                            &uuid_clone, starts_at, Some(stops_at), focus, 0
-                        ).await {
-                            crate::logging::log_event(&format!("[TimeEntry] STOP upsert failed: {}", e));
-                        }
-                    }
-                }
-
-                // Clear session so next start generates a fresh UUID
-                *state.current_session_uuid.lock().await = String::new();
-                state.current_session_start_ts.store(0, Ordering::SeqCst);
-            }
-        }
+        finalize_open_session(state.inner(), counter.inner(), "STOP").await;
 
         crate::sync::scheduler::save_local_timer_state(state.inner()).await;
     }
@@ -511,13 +530,13 @@ pub fn run() {
         .or_else(|_| {
             option_env!("SUPABASE_URL").map(String::from).ok_or("MISSING")
         })
-        .unwrap_or_else(|_| "https://oxkuxwkehinhyxfsauqe.supabase.co".to_string());
+        .unwrap_or_else(|_| "https://supabase-absensi.ubig.web.id".to_string());
         
     let supabase_key = std::env::var("SUPABASE_KEY")
         .or_else(|_| {
             option_env!("SUPABASE_KEY").map(String::from).ok_or("MISSING")
         })
-        .unwrap_or_else(|_| "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im94a3V4d2tlaGluaHl4ZnNhdXFlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NTc5NDYxOTMsImV4cCI6MjA3MzUyMjE5M30.g3BjGtZCSFxnBDwMWkaM2mEcnCkoDL92fvTP_gUgR20".to_string());
+        .unwrap_or_else(|_| "sb_publishable_2RHmsHmy3vSXeQy-t2fTRV_fJmG6GgM".to_string());
 
     let supabase_client = Arc::new(SupabaseClient::new(supabase_url, supabase_key));
 
@@ -551,6 +570,7 @@ pub fn run() {
         idle_threshold_seconds: std::sync::atomic::AtomicI32::new(300),
         current_session_uuid: tokio::sync::Mutex::new(String::new()),
         current_session_start_ts: std::sync::atomic::AtomicI64::new(0),
+        active_session_synced: std::sync::atomic::AtomicBool::new(false),
     });
 
     let counter = Arc::new(ActivityCounter::new());
@@ -817,37 +837,7 @@ pub fn run() {
                 log_event("Exit requested. Finalizing current session and saving timer state...");
                 tauri::async_runtime::block_on(async {
                     // Finalize current time_entry session if one is open
-                    {
-                        let session_uuid = app_state_exit.current_session_uuid.lock().await.clone();
-                        let start_ts = app_state_exit.current_session_start_ts.load(Ordering::SeqCst);
-
-                        if !session_uuid.is_empty() && start_ts > 0 {
-                            let starts_at = chrono::TimeZone::timestamp_opt(&chrono::Utc, start_ts, 0)
-                                .single()
-                                .unwrap_or_else(chrono::Utc::now);
-                            let stops_at = chrono::Utc::now();
-                            let focus = counter_exit.tracked_seconds_since_sync.load(Ordering::SeqCst);
-                            let token_opt = app_state_exit.auth_token.lock().await.clone();
-                            let m_id = app_state_exit.member_id.load(Ordering::SeqCst);
-                            let p_id = app_state_exit.project_id.load(Ordering::SeqCst);
-                            let p_opt = if p_id != 0 { Some(p_id) } else { None };
-
-                            if let Some(tok) = token_opt {
-                                if m_id != 0 {
-                                    let sb = app_state_exit.supabase.clone();
-                                    if let Err(e) = sb.upsert_time_entry(
-                                        &tok, m_id, p_opt, &session_uuid,
-                                        starts_at, Some(stops_at), focus, 0
-                                    ).await {
-                                        crate::logging::log_event(&format!("[TimeEntry] EXIT finalize failed: {}", e));
-                                    }
-                                }
-                            }
-
-                            *app_state_exit.current_session_uuid.lock().await = String::new();
-                            app_state_exit.current_session_start_ts.store(0, Ordering::SeqCst);
-                        }
-                    }
+                    finalize_open_session(&app_state_exit, &counter_exit, "EXIT").await;
 
                     crate::sync::scheduler::save_local_timer_state(&app_state_exit).await;
                     log_event("Attempting final graceful flush (max 5 seconds)...");

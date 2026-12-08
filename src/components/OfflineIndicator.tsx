@@ -5,7 +5,7 @@ type ConnectionState = "offline" | "server-unreachable" | "online";
 // Endpoint ringan untuk health-check koneksi ke server.
 // Ganti dengan URL health check backend yang sebenarnya jika tersedia.
 // Saat ini menggunakan favicon Supabase sebagai proxy deteksi.
-const HEALTH_CHECK_URL = "https://supabase.com/favicon.ico";
+const HEALTH_CHECK_URL = "https://supabase-absensi.ubig.web.id/auth/v1/health";
 const HEALTH_CHECK_TIMEOUT_MS = 5000;
 const HEALTH_CHECK_INTERVAL_MS = 30_000; // cek tiap 30 detik saat online
 

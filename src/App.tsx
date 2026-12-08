@@ -382,8 +382,11 @@ function App() {
         } else {
           log(`[Startup] Last selected org ${lastSelected.orgId} not found in fetched data`);
         }
+      } else if (data.length > 0) {
+        log(`[Startup] No last selected org/project, auto-selecting first org=${data[0].id}`);
+        handleOrgChange(data[0].id, undefined, data, true);
       } else {
-        log(`[Startup] No last selected org/project to restore`);
+        log(`[Startup] No last selected org/project and no organizations found`);
       }
     } catch (err) {
       log("[Startup] All retries exhausted.");
@@ -507,28 +510,38 @@ function App() {
     }
   };
   const handleOrgChange = async (orgId: number, targetProjectId?: number, orgsList?: Organization[], isRestoring: boolean = false) => {
-    if (isTracking && !isRestoring) return;
+    const storeState = useAppStore.getState();
+    if (storeState.isTracking && !isRestoring) return;
+
+    const isSameOrg = storeState.selectedOrgId === orgId;
+    // Skip resetting UI state if restoring/reconnecting to the already-active org while tracking
+    if (isRestoring && isSameOrg && storeState.isTracking) {
+      return;
+    }
+
     const switchSeq = orgSwitchSeqRef.current + 1;
     orgSwitchSeqRef.current = switchSeq;
 
-    // 1. Instant UI update
+    // 1. Instant UI update — preserve displayed timer & projects when refreshing the same org
     setSelectedOrgId(orgId);
-    setSelectedProjectId(null);
-    setSelectedTaskId(null);
-    setProjects([]);
-    setTasks([]);
-    setSecondsElapsed(0); // Reset timer display immediately
+    if (!isSameOrg) {
+      setSelectedProjectId(null);
+      setSelectedTaskId(null);
+      setProjects([]);
+      setTasks([]);
+      setSecondsElapsed(0);
+    }
 
     try {
       await invoke("write_log", { message: `Switching to org ${orgId} (Instant Mode)...` });
-      const currentOrgs = orgsList || organizations;
+      const currentOrgs = orgsList || useAppStore.getState().organizations;
       const selectedOrg = currentOrgs.find((org) => org.id === orgId);
       const memberId = selectedOrg?.member_id ?? null;
 
       // START background switch - do NOT await here to keep UI snappy
       const switchPromise = invoke("set_active_org", {
         orgId: orgId,
-        currentSeconds: secondsElapsed,
+        currentSeconds: useAppStore.getState().secondsElapsed,
         memberId: memberId
       });
 
@@ -539,8 +552,10 @@ function App() {
       if (orgSwitchSeqRef.current !== switchSeq) return;
 
       if (loadedProjects.length > 0) {
-        const isProjectValid = targetProjectId && loadedProjects.some(p => p.id === targetProjectId);
-        const nextProjectId = isProjectValid ? targetProjectId! : loadedProjects[0].id;
+        const currentProjId = useAppStore.getState().selectedProjectId;
+        const preferredProjId = targetProjectId ?? (isSameOrg ? currentProjId ?? undefined : undefined);
+        const isProjectValid = preferredProjId && loadedProjects.some(p => p.id === preferredProjId);
+        const nextProjectId = isProjectValid ? preferredProjId! : loadedProjects[0].id;
         setSelectedProjectId(nextProjectId);
         fetchTasks(nextProjectId, switchSeq);
 
@@ -559,11 +574,12 @@ function App() {
 
       if (orgSwitchSeqRef.current === switchSeq) {
         setSecondsElapsed(syncedSeconds);
-        // Silently fetch remote stats to correct any local/client drift
+        // Silently fetch remote stats when idle to correct any local/client drift
         invoke<number>("get_org_seconds", { orgId: orgId, memberId })
           .then((remoteSeconds) => {
-            if (orgSwitchSeqRef.current === switchSeq) {
-              setSecondsElapsed(remoteSeconds);
+            const latest = useAppStore.getState();
+            if (orgSwitchSeqRef.current === switchSeq && !latest.isTracking) {
+              setSecondsElapsed(Math.max(remoteSeconds, syncedSeconds));
             }
           })
           .catch(() => { });
@@ -660,8 +676,15 @@ function App() {
       }
     }
 
-    await invoke("toggle_tracking", { enable: newState });
-    await invoke("write_log", { message: newState ? "Tracking Started" : "Tracking Paused" });
+    try {
+      await invoke("toggle_tracking", { enable: newState });
+      await invoke("write_log", { message: newState ? "Tracking Started" : "Tracking Paused" });
+    } catch (err) {
+      setIsTracking(!newState);
+      console.error("Failed to toggle tracking:", err);
+      await invoke("write_log", { message: `toggle_tracking failed: ${String(err)}` }).catch(() => {});
+      return;
+    }
 
     // ── Linux URL tracking notice (once per day) ────────────────────────────
     // Browser URL tracking is not natively available on Linux without a
@@ -708,9 +731,9 @@ function App() {
   const handleLogout = async () => {
     try {
       await invoke("logout");
+      localStorage.removeItem("recent_project");
+      useAppStore.getState().resetData();
       setIsAuthenticated(false);
-      setSecondsElapsed(0);
-      setIsTracking(false);
     } catch (err) {
       console.error("Logout failed:", err);
     }

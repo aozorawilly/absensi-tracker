@@ -75,7 +75,11 @@ pub async fn get_org_seconds(
     };
 
     let member_id = member_id.unwrap_or_else(|| state.member_id.load(Ordering::SeqCst));
-    Ok(get_org_seconds_with_local_fallback(&state, &token, &user_id, member_id, org_id).await)
+    let secs = get_org_seconds_with_local_fallback(&state, &token, &user_id, member_id, org_id).await;
+    if state.organization_id.load(Ordering::SeqCst) == org_id {
+        state.timer_seconds.store(secs, Ordering::SeqCst);
+    }
+    Ok(secs)
 }
 
 #[tauri::command]
@@ -208,7 +212,7 @@ pub async fn get_org_seconds_with_local_fallback(
     let local_seconds = get_local_org_seconds(state, user_id, org_id).await;
 
     match state.supabase.get_org_stats(token, member_id, org_id).await {
-        Ok(remote_seconds) => std::cmp::max(remote_seconds, local_seconds),
+        Ok(remote_seconds) => remote_seconds,
         Err(err) => {
             log_event(&format!(
                 "[Sync] Org stats unavailable for {}: {}. Using local cache: {}s.",

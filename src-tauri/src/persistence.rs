@@ -233,6 +233,16 @@ impl PersistenceManager {
         let _ = fs::remove_file(self.get_state_path());
     }
 
+    pub fn clear_user_session_cache(&self) {
+        if let Ok(mut conn) = self.db.pool.get() {
+            if let Ok(tx) = conn.transaction() {
+                let _ = tx.execute("DELETE FROM cached_organizations", []);
+                let _ = tx.execute("DELETE FROM cached_projects", []);
+                let _ = tx.commit();
+            }
+        }
+    }
+
     pub fn save_organizations(&self, orgs: &[Organization]) {
         if let Ok(mut conn) = self.db.pool.get() {
             if let Ok(tx) = conn.transaction() {

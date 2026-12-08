@@ -23,6 +23,9 @@ pub async fn save_local_timer_state(state: &Arc<AppState>) {
             ls.last_user_id = Some(uid.clone());
         }
         
+        if ls.last_update_date.is_empty() {
+            ls.last_update_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        }
         if org_id != 0 {
             ls.org_seconds.insert(org_id, timer_val);
         }
@@ -108,6 +111,36 @@ pub async fn perform_sync_with_context(
         }
     };
 
+    // 0. Ensure active time_entry session has been synced to server (retries if initial START failed)
+    if is_tracking
+        && !state.active_session_synced.load(Ordering::SeqCst)
+        && state.supabase.is_network_available()
+    {
+        let session_uuid = state.current_session_uuid.lock().await.clone();
+        let start_ts = state.current_session_start_ts.load(Ordering::SeqCst);
+        if !session_uuid.is_empty() && start_ts > 0 {
+            let starts_at = chrono::TimeZone::timestamp_opt(&chrono::Utc, start_ts, 0)
+                .single()
+                .unwrap_or(now_utc);
+            match state
+                .supabase
+                .upsert_time_entry(&token, member_id, p_opt, &session_uuid, starts_at, None, 0, 0)
+                .await
+            {
+                Ok(()) => {
+                    let active_uuid = state.current_session_uuid.lock().await;
+                    if *active_uuid == session_uuid {
+                        state.active_session_synced.store(true, Ordering::SeqCst);
+                    }
+                    log_event(&format!("[TimeEntry] Retry START upsert succeeded for session {}", session_uuid));
+                }
+                Err(e) => {
+                    log_event(&format!("[TimeEntry] Retry START upsert failed: {}", e));
+                }
+            }
+        }
+    }
+
     // 1. Sync metrics to server (Delta sync)
     if is_tracking || counter.keys_count.load(Ordering::SeqCst) > 0 || counter.tracked_seconds_since_sync.load(Ordering::SeqCst) > 0 {
         sync_internal(state, counter, &token, member_id, p_opt, now_utc, &user_id).await;
@@ -132,8 +165,20 @@ pub async fn perform_sync_with_context(
             let queue_is_empty = {
                 let p_lock = state.persistence.lock().await;
                 if let Some(pm) = p_lock.as_ref() {
-                    let q = pm.load_queue();
-                    q.screenshots.is_empty() && q.activities.is_empty() && q.usage_batches.is_empty()
+                    if let Ok(conn) = pm.db.pool.get() {
+                        let has_pending_act = crate::db::repositories::activity::get_pending_batch(&conn, 1)
+                            .map(|rows| !rows.is_empty())
+                            .unwrap_or(false);
+                        let has_pending_usage = crate::db::repositories::usage::get_pending_batch(&conn, 1)
+                            .map(|rows| !rows.is_empty())
+                            .unwrap_or(false);
+                        let has_pending_shots = crate::db::repositories::screenshot::get_pending_metadata(&conn, 1)
+                            .map(|rows| !rows.is_empty())
+                            .unwrap_or(false);
+                        !has_pending_act && !has_pending_usage && !has_pending_shots
+                    } else {
+                        false
+                    }
                 } else {
                     true
                 }
@@ -174,14 +219,25 @@ pub async fn check_and_reset_if_new_day(state: &Arc<AppState>, handle: &AppHandl
     let today = now_local.format("%Y-%m-%d").to_string();
 
     let mut should_reset = false;
+    let mut needs_date_init = false;
     let mut last_date_str = String::new();
 
     if let Some(pm) = state.persistence.lock().await.as_ref() {
         if let Some(ls) = pm.load_state() {
-            if ls.last_update_date != today {
+            if ls.last_update_date.is_empty() {
+                needs_date_init = true;
+            } else if ls.last_update_date != today {
                 should_reset = true;
                 last_date_str = ls.last_update_date.clone();
             }
+        }
+    }
+
+    if needs_date_init {
+        if let Some(pm) = state.persistence.lock().await.as_ref() {
+            let mut ls = pm.load_state().unwrap_or_default();
+            ls.last_update_date = today.clone();
+            pm.save_state(&ls);
         }
     }
 
