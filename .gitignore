@@ -52,3 +52,5 @@ src-tauri/gen/
 # 6. Tauri signing secrets
 # ========================
 .tauri/signer.key
+
+.tauri-key

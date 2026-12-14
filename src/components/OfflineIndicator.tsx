@@ -38,10 +38,6 @@ export const OfflineIndicator: React.FC = () => {
     const updateState = async () => {
       if (!navigator.onLine) {
         setConnState("offline");
-        if (healthCheckTimer) {
-          clearInterval(healthCheckTimer);
-          healthCheckTimer = null;
-        }
         return;
       }
 
@@ -53,20 +49,14 @@ export const OfflineIndicator: React.FC = () => {
     const handleOnline = () => void updateState();
     const handleOffline = () => {
       setConnState("offline");
-      if (healthCheckTimer) {
-        clearInterval(healthCheckTimer);
-        healthCheckTimer = null;
-      }
     };
 
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
 
-    // Cek berkala saat browser mengklaim online (untuk deteksi firewall/proxy)
-    if (navigator.onLine) {
-      void updateState();
-      healthCheckTimer = setInterval(() => void updateState(), HEALTH_CHECK_INTERVAL_MS);
-    }
+    // Cek berkala agar otomatis pulih begitu koneksi & DNS siap setelah WiFi kembali
+    void updateState();
+    healthCheckTimer = setInterval(() => void updateState(), HEALTH_CHECK_INTERVAL_MS);
 
     return () => {
       window.removeEventListener("online", handleOnline);
