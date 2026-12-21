@@ -371,14 +371,14 @@ impl SupabaseClient {
         data: Vec<u8>,
     ) -> Result<String, String> {
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-        let file_path = format!("{}/{}.jpg", member_id, timestamp);
+        let file_path = format!("{}/{}.webp", member_id, timestamp);
         let url = format!("{}/storage/v1/object/screenshots/{}", self.url, file_path);
 
         let response = self
             .client
             .post(url)
             .header("Authorization", format!("Bearer {}", token))
-            .header("Content-Type", "image/jpeg")
+            .header("Content-Type", "image/webp")
             .body(data)
             .send()
             .await

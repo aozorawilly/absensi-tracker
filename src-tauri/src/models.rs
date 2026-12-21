@@ -54,10 +54,13 @@ pub struct ActivityRecord {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AppUsageLog {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
     pub organization_member_id: i64,
+    #[serde(rename = "process_name")]
     pub app_name: String,
     pub time_spent_seconds: i32,
+    #[serde(rename = "sessions_count")]
     pub sessions_added: i32,
     pub usage_date: String,
     pub project_id: Option<i64>,
@@ -65,10 +68,14 @@ pub struct AppUsageLog {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UrlUsageLog {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
     pub organization_member_id: i64,
+    #[serde(rename = "full_url")]
     pub url: String,
+    #[serde(rename = "window_title")]
     pub title: String,
+    #[serde(rename = "base_domain")]
     pub domain: String,
     pub time_spent_seconds: i32,
     pub usage_date: String,
