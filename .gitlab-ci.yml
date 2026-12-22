@@ -55,9 +55,9 @@ build_linux:
     expire_in: 1 month
     paths:
       - src-tauri/target/release/Absensi-Tracker
-      - src-tauri/target/release/app-desktop
-      - src-tauri/target/release/tauri-app
-      - src-tauri/target/release/bundle/
+      - src-tauri/target/release/bundle/deb/*.deb
+      - src-tauri/target/release/bundle/rpm/*.rpm
+      - src-tauri/target/release/bundle/appimage/*.AppImage
 
   only:
     - main
