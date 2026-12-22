@@ -57,7 +57,6 @@ build_linux:
       - src-tauri/target/release/Absensi-Tracker
       - src-tauri/target/release/bundle/deb/*.deb
       - src-tauri/target/release/bundle/rpm/*.rpm
-      - src-tauri/target/release/bundle/appimage/*.AppImage
 
   only:
     - main
