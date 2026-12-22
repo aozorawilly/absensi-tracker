@@ -253,6 +253,7 @@ impl TrackerManager {
         });
 
         // Initialize and start plugins (gunakan tx terbaru)
+        crate::logging::log_event(&format!("[TrackerManager] start: record_activity={}, track_apps_urls={}", record_activity, track_apps_urls));
         self.initialize_and_start_plugins(ext_state, record_activity, track_apps_urls);
 
         // Supervisor loop every 30s

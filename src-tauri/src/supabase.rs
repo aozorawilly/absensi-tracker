@@ -876,7 +876,7 @@ impl SupabaseClient {
                             }
                         }
                         if let Some(val) = settings.get("track_apps_urls") {
-                            if let Some(b) = val.as_bool() {
+                            if let Some(b) = Self::parse_setting_enabled(val) {
                                 track_apps_urls = b;
                                 track_apps_urls_found = true;
                             }
@@ -903,12 +903,12 @@ impl SupabaseClient {
                     for row in rows {
                         if let (Some(key), Some(val)) = (row.get("setting_key"), row.get("setting_value")) {
                             if key.as_str() == Some("record_activity") && !record_activity_found {
-                                if let Some(b) = val.as_bool() {
+                                if let Some(b) = Self::parse_setting_enabled(val) {
                                     record_activity = b;
                                 }
                             }
                             if key.as_str() == Some("track_apps_urls") && !track_apps_urls_found {
-                                if let Some(b) = val.as_bool() {
+                                if let Some(b) = Self::parse_setting_enabled(val) {
                                     track_apps_urls = b;
                                 }
                             }
@@ -919,6 +919,20 @@ impl SupabaseClient {
         }
 
         Ok((record_activity, track_apps_urls))
+    }
+
+    fn parse_setting_enabled(val: &serde_json::Value) -> Option<bool> {
+        if let Some(b) = val.as_bool() {
+            return Some(b);
+        }
+        if let Some(s) = val.as_str() {
+            return match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "on" | "all" | "apps-urls" | "apps" | "time-tracking" | "1" => Some(true),
+                "false" | "off" | "0" => Some(false),
+                _ => None,
+            };
+        }
+        None
     }
 
     #[allow(dead_code)]

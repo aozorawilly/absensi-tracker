@@ -411,6 +411,30 @@ async fn toggle_tracking(
     Ok(())
 }
 
+async fn sync_kept_idle_seconds(
+    sb: Arc<crate::supabase::SupabaseClient>,
+    token: String,
+    member_id: i64,
+    p_opt: Option<i64>,
+    extra_idle: i32,
+    end_time: chrono::DateTime<chrono::Utc>,
+) {
+    let mut remaining = extra_idle;
+    let mut cursor = end_time;
+    while remaining > 0 {
+        let chunk = remaining.min(600);
+        let slot_str = crate::supabase::get_ten_minute_slot_string_utc(cursor);
+        if let Err(e) = sb
+            .upsert_activity_rpc(&token, member_id, p_opt, &slot_str, chunk, 0, 0, 0, 0)
+            .await
+        {
+            crate::logging::log_event(&format!("[IdleKeep] Failed to sync {}s to slot {}: {}", chunk, slot_str, e));
+        }
+        remaining -= chunk;
+        cursor -= chrono::Duration::seconds(600);
+    }
+}
+
 #[tauri::command]
 async fn handle_idle_result(
     result: String,
@@ -431,10 +455,13 @@ async fn handle_idle_result(
     match result.as_str() {
         "keep" => {
             // Bagian pre-threshold sudah otomatis kehitung sebelumnya, jangan ditambah lagi.
-            // Cuma bagian "extra" (selama dialog kebuka, yang di-freeze) yang perlu ditambahkan.
-            counter.tracked_seconds_since_sync.fetch_add(extra_idle, Ordering::SeqCst);
+            // Bagian "extra" langsung ditambahkan ke timer lokal dan didistribusikan per slot 10 menit ke server
+            // agar tidak terpotong batas 600s pada slot saat ini.
+            if extra_idle > 0 {
+                state.timer_seconds.fetch_add(extra_idle, Ordering::SeqCst);
+            }
 
-            // --- Phase A.5: Insert idle_time_records saat user pilih keep ---
+            // --- Phase A.5: Insert idle_time_records & sync extra_idle saat user pilih keep ---
             let token = { let guard = state.auth_token.lock().await; guard.clone() };
             let member_id = state.member_id.load(Ordering::SeqCst);
             let project_id = state.project_id.load(Ordering::SeqCst);
@@ -445,6 +472,9 @@ async fn handle_idle_result(
                     let sb = state.supabase.clone();
                     let p_opt = if project_id != 0 { Some(project_id) } else { None };
                     tauri::async_runtime::spawn(async move {
+                        if extra_idle > 0 {
+                            sync_kept_idle_seconds(sb.clone(), t.clone(), member_id, p_opt, extra_idle, end_time).await;
+                        }
                         if let Err(e) = sb.insert_idle_record(&t, member_id, p_opt,
                             start_time, end_time, "user_kept"
                         ).await {
@@ -456,11 +486,13 @@ async fn handle_idle_result(
         }
         "stop" => {
             // Sama seperti "keep" (radio = keep idle time), cuma tombolnya "stop".
-            counter.tracked_seconds_since_sync.fetch_add(extra_idle, Ordering::SeqCst);
+            if extra_idle > 0 {
+                state.timer_seconds.fetch_add(extra_idle, Ordering::SeqCst);
+            }
             state.is_tracking.store(false, Ordering::SeqCst);
             counter.is_tracking.store(false, Ordering::SeqCst);
 
-            // --- Phase A.5: Insert idle_time_records saat user pilih stop (keep idle) ---
+            // --- Phase A.5: Insert idle_time_records & sync extra_idle saat user pilih stop (keep idle) ---
             let token = { let guard = state.auth_token.lock().await; guard.clone() };
             let member_id = state.member_id.load(Ordering::SeqCst);
             let project_id = state.project_id.load(Ordering::SeqCst);
@@ -471,6 +503,9 @@ async fn handle_idle_result(
                     let sb = state.supabase.clone();
                     let p_opt = if project_id != 0 { Some(project_id) } else { None };
                     tauri::async_runtime::spawn(async move {
+                        if extra_idle > 0 {
+                            sync_kept_idle_seconds(sb.clone(), t.clone(), member_id, p_opt, extra_idle, end_time).await;
+                        }
                         if let Err(e) = sb.insert_idle_record(&t, member_id, p_opt,
                             start_time, end_time, "user_kept"
                         ).await {
@@ -585,6 +620,13 @@ pub fn run() {
     crate::memory::start_memory_trimmer();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())

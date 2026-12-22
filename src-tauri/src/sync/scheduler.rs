@@ -616,6 +616,7 @@ async fn sync_internal(
     };
 
     let keys = counter.keys_count.swap(0, Ordering::SeqCst);
+    log_event(&format!("[Sync] Drained {} app_records, {} url_records", app_records.len(), url_records.len()));
     let clicks = counter.clicks_count.swap(0, Ordering::SeqCst);
     let kb_secs = counter.kb_active_seconds.swap(0, Ordering::SeqCst);
     let mouse_secs = counter.mouse_active_seconds.swap(0, Ordering::SeqCst);
